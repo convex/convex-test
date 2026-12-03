@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.76
+
+### Patch Changes
+
+- Fix module discovery picking a local component's `_generated` directory as the app root when it sorts before the app's own `_generated` directory. The shallowest `_generated` directory is now used. ([#223](https://github.com/convex/convex-test/issues/223))
+
 ## 0.0.75
 
 ### Patch Changes
