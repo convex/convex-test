@@ -13,7 +13,12 @@ async function asyncSyscall(op: string, args: unknown) {
 }
 
 export const sign = mutation({
-  args: { claims: v.optional(v.any()), expiresInSeconds: v.number() },
+  args: {
+    claims: v.optional(v.any()),
+    expiresInSeconds: v.number(),
+    // Any value, so tests can pass names the backend refuses.
+    algorithm: v.optional(v.any()),
+  },
   returns: v.string(),
   handler: async (ctx, args) => {
     return await ctx.auth.signJwt({ ...args, claims: args.claims });
