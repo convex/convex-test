@@ -5,6 +5,7 @@ import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.*s");
 const realSetTimeout = globalThis.setTimeout;
+const dayMs = 24 * 60 * 60 * 1000;
 
 async function blockedScheduledFunction() {
   let notifyLoading!: () => void;
@@ -170,6 +171,29 @@ describe("with fake timers", () => {
     expect(jobs).toMatchObject([{ state: { kind: "canceled" } }]);
     const result = await t.query(internal.scheduler.list);
     expect(result).toMatchObject([]);
+  });
+
+  test("function scheduled across several max-length timers waits until its time", async () => {
+    const t = convexTest(schema);
+    // 60 days is three timer steps, so a step schedules another step.
+    await t.mutation(api.scheduler.mutationSchedulingAction, {
+      delayMs: 60 * dayMs,
+      body: "far future",
+    });
+
+    vi.advanceTimersByTime(60 * dayMs - 1);
+    await t.finishInProgressScheduledFunctions();
+    {
+      const jobs = await t.query(internal.scheduler.jobs);
+      expect(jobs).toMatchObject([{ state: { kind: "pending" } }]);
+    }
+
+    vi.advanceTimersByTime(1);
+    await t.finishInProgressScheduledFunctions();
+    {
+      const jobs = await t.query(internal.scheduler.jobs);
+      expect(jobs).toMatchObject([{ state: { kind: "success" } }]);
+    }
   });
 
   test("action scheduling action", async () => {
@@ -475,6 +499,28 @@ describe("with fake timers", () => {
   });
 });
 
+describe("with fake setTimeout but real Date", () => {
+  // A custom `toFake` replaces vitest's default list, so Date stays real
+  // and doesn't move when fake timers advance.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test("finishAllScheduledFunctions runs a function scheduled more than 24.8 days ahead", async () => {
+    const t = convexTest(schema);
+    await t.mutation(api.scheduler.mutationSchedulingAction, {
+      delayMs: 30 * dayMs,
+      body: "far future",
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const result = await t.query(internal.scheduler.list);
+    expect(result).toMatchObject([{ body: "far future", author: "AI" }]);
+  });
+});
+
 describe("with real timers", () => {
   test("action can schedule a mutation and poll for its effect without finish*", async () => {
     // The scheduled mutation's setTimeout fires naturally while the action
@@ -541,5 +587,29 @@ describe("scheduled under real timers, drained under fake timers", () => {
 
     const jobs = await t.query(internal.scheduler.jobs);
     expect(jobs).toMatchObject([{ state: { kind: "pending" } }]);
+  });
+
+  test("function scheduled more than 24.8 days ahead under real timers stays pending", async () => {
+    const t = convexTest(schema);
+    await t.mutation(api.scheduler.mutationSchedulingAction, {
+      delayMs: 30 * dayMs,
+      body: "never runs",
+    });
+    // An overflowing setTimeout delay would fire after 1 ms.
+    await new Promise<void>((resolve) => realSetTimeout(resolve, 20));
+    await t.finishInProgressScheduledFunctions();
+    {
+      const jobs = await t.query(internal.scheduler.jobs);
+      expect(jobs).toMatchObject([{ state: { kind: "pending" } }]);
+    }
+
+    vi.useFakeTimers();
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    vi.useRealTimers();
+
+    const jobs = await t.query(internal.scheduler.jobs);
+    expect(jobs).toMatchObject([{ state: { kind: "pending" } }]);
+    const result = await t.query(internal.scheduler.list);
+    expect(result).toMatchObject([]);
   });
 });

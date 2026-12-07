@@ -2289,7 +2289,7 @@ function asyncSyscallImpl() {
         // rather than inheriting a stale parent lock.
         nestedTxStorage.exit(() => {
           scheduler.timerScheduled();
-          frameworkSetTimeoutAt(
+          frameworkSetLongTimeout(
             () => {
               scheduler.timerFired();
               const promise = convexGlobalStorage
@@ -2310,7 +2310,7 @@ function asyncSyscallImpl() {
             },
             // Like the backend's scheduler, measure the due time against the
             // wall clock, not the scheduling transaction's pinned time.
-            tsInSecs * 1000,
+            Math.max(0, tsInSecs * 1000 - frameworkNow()),
           );
         });
         return JSON.stringify(convexToJson(jobId));
@@ -3279,20 +3279,21 @@ function frameworkSetTimeout(
 }
 
 // setTimeout fires after 1 ms when given a delay above 2^31-1 ms (about 24.8
-// days). Wait in steps of at most that long, measuring the remaining time
-// against `frameworkNow()` before each step.
+// days), so wait in steps of at most that long. Count the remaining delay down
+// from the timers instead of re-reading the clock, so it always runs out (even
+// if Date isn't faked) and long delays follow fake-clock jumps the same way
+// short ones do.
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
-function frameworkSetTimeoutAt(cb: () => void, dueAtMs: number): void {
-  const delay = Math.max(0, dueAtMs - frameworkNow());
-  if (delay <= MAX_TIMER_DELAY_MS) {
-    frameworkSetTimeout(cb, delay);
-  } else {
-    frameworkSetTimeout(
-      () => frameworkSetTimeoutAt(cb, dueAtMs),
-      MAX_TIMER_DELAY_MS,
-    );
+function frameworkSetLongTimeout(cb: () => void, ms: number): void {
+  if (ms <= MAX_TIMER_DELAY_MS) {
+    frameworkSetTimeout(cb, ms);
+    return;
   }
+  frameworkSetTimeout(
+    () => frameworkSetLongTimeout(cb, ms - MAX_TIMER_DELAY_MS),
+    MAX_TIMER_DELAY_MS,
+  );
 }
 
 // Globals that the real Convex runtime does not provide inside queries and
