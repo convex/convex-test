@@ -2289,7 +2289,7 @@ function asyncSyscallImpl() {
         // rather than inheriting a stale parent lock.
         nestedTxStorage.exit(() => {
           scheduler.timerScheduled();
-          frameworkSetTimeout(
+          frameworkSetLongTimeout(
             () => {
               scheduler.timerFired();
               const promise = convexGlobalStorage
@@ -3276,6 +3276,24 @@ function frameworkSetTimeout(
   ms?: number,
 ): ReturnType<typeof setTimeout> {
   return globalOverridesStorage.exit(() => globalThis.setTimeout(cb, ms));
+}
+
+// setTimeout fires after 1 ms when given a delay above 2^31-1 ms (about 24.8
+// days), so wait in steps of at most that long. Count the remaining delay down
+// from the timers instead of re-reading the clock, so it always runs out (even
+// if Date isn't faked) and long delays follow fake-clock jumps the same way
+// short ones do.
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+function frameworkSetLongTimeout(cb: () => void, ms: number): void {
+  if (ms <= MAX_TIMER_DELAY_MS) {
+    frameworkSetTimeout(cb, ms);
+    return;
+  }
+  frameworkSetTimeout(
+    () => frameworkSetLongTimeout(cb, ms - MAX_TIMER_DELAY_MS),
+    MAX_TIMER_DELAY_MS,
+  );
 }
 
 // Globals that the real Convex runtime does not provide inside queries and
