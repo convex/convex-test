@@ -196,6 +196,21 @@ describe("with fake timers", () => {
     }
   });
 
+  test("a single advance past a long delay runs the function", async () => {
+    const t = convexTest(schema);
+    await t.mutation(api.scheduler.mutationSchedulingAction, {
+      delayMs: 50 * dayMs,
+      body: "far future",
+    });
+    // advanceTimersByTime also fires timers created during the advance, so
+    // the later timer steps run in this same call.
+    vi.advanceTimersByTime(50 * dayMs);
+    await t.finishInProgressScheduledFunctions();
+    const jobs = await t.query(internal.scheduler.jobs);
+    expect(jobs).toMatchObject([{ state: { kind: "success" } }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   test("finishAllScheduledFunctions keeps waiting between timer steps", async () => {
     const t = convexTest(schema);
     await t.mutation(api.scheduler.mutationSchedulingAction, {
