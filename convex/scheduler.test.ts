@@ -196,6 +196,60 @@ describe("with fake timers", () => {
     }
   });
 
+  test("finishAllScheduledFunctions keeps waiting between timer steps", async () => {
+    const t = convexTest(schema);
+    await t.mutation(api.scheduler.mutationSchedulingAction, {
+      delayMs: 30 * dayMs,
+      body: "far future",
+    });
+    // Fire one timer per call, so finishAllScheduledFunctions sees the job
+    // between its first and last step.
+    await t.finishAllScheduledFunctions(() => vi.advanceTimersToNextTimer());
+    const result = await t.query(internal.scheduler.list);
+    expect(result).toMatchObject([{ body: "far future", author: "AI" }]);
+  });
+
+  test("long delays follow fake clock jumps the same way short ones do", async () => {
+    const t = convexTest(schema);
+    await t.mutation(api.scheduler.mutationSchedulingAction, {
+      delayMs: dayMs,
+      body: "short",
+    });
+    await t.mutation(api.scheduler.mutationSchedulingAction, {
+      delayMs: 30 * dayMs,
+      body: "long",
+    });
+    const states = async () => {
+      const jobs = await t.query(internal.scheduler.jobs);
+      return Object.fromEntries(
+        jobs.map((job) => [
+          (job.args[0] as { body: string }).body,
+          job.state.kind,
+        ]),
+      );
+    };
+
+    // Moving the clock doesn't move pending timers: each delay still counts
+    // from when its job was scheduled.
+    vi.setSystemTime(Date.now() + 10 * dayMs);
+
+    vi.advanceTimersByTime(dayMs - 1);
+    await t.finishInProgressScheduledFunctions();
+    expect(await states()).toEqual({ short: "pending", long: "pending" });
+
+    vi.advanceTimersByTime(1);
+    await t.finishInProgressScheduledFunctions();
+    expect(await states()).toEqual({ short: "success", long: "pending" });
+
+    vi.advanceTimersByTime(29 * dayMs - 1);
+    await t.finishInProgressScheduledFunctions();
+    expect(await states()).toEqual({ short: "success", long: "pending" });
+
+    vi.advanceTimersByTime(1);
+    await t.finishInProgressScheduledFunctions();
+    expect(await states()).toEqual({ short: "success", long: "success" });
+  });
+
   test("action scheduling action", async () => {
     const t = convexTest(schema);
     await t.action(api.scheduler.actionSchedulingAction, {
