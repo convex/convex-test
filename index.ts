@@ -1750,11 +1750,18 @@ function mutationAuth(auth: AuthFake) {
   };
 }
 
+// What the backend answers when asked for an ML-DSA token before it has
+// enabled signing them.
+const ML_DSA_SIGNING_NOT_ENABLED =
+  "This backend cannot sign ML-DSA tokens yet.";
+
 // Mirrors the backend's `1.0/signJwt` syscall, including its validation and
 // its order. Tokens are signed with a key generated for the `convexTest`
 // instance rather than the deployment's key.
 async function signDeploymentJwt(args: any): Promise<string> {
   const { claims: rawClaims = {}, expiresInSeconds } = args ?? {};
+  // Absent means ES256, and so does `null`, as on the backend.
+  const algorithm: unknown = args?.algorithm ?? "ES256";
   if (
     typeof rawClaims !== "object" ||
     rawClaims === null ||
@@ -1772,6 +1779,18 @@ async function signDeploymentJwt(args: any): Promise<string> {
     throw new Error(
       "Invalid arguments for auth.signJwt: expiresInSeconds must be a number of seconds, at least 1",
     );
+  }
+  // The backend compares the name exactly, so "ml-dsa-44" is refused, and it
+  // signs with no other ML-DSA parameter set. It refuses a value that is not
+  // a string too, but in its JSON parser's words, which this doesn't copy.
+  if (algorithm !== "ES256" && algorithm !== "ML-DSA-44") {
+    throw new Error(
+      'Invalid arguments for auth.signJwt: algorithm must be "ES256" or "ML-DSA-44"',
+    );
+  }
+  // Checked before the claims, as the backend does.
+  if (algorithm === "ML-DSA-44" && !getConvexGlobal().signJwtMlDsa) {
+    throw new Error(ML_DSA_SIGNING_NOT_ENABLED);
   }
   const claims: Record<string, any> = { ...rawClaims };
   for (const reserved of ["iss", "iat", "exp"]) {
@@ -1829,14 +1848,19 @@ async function signDeploymentJwt(args: any): Promise<string> {
     iat: issuedAt,
     exp: issuedAt + expiresIn,
   };
-  const { privateKey, kid } = await getDeploymentJwtKey();
-  const header = { alg: "ES256", typ: "JWT", kid };
+  const { privateKey, kid } =
+    algorithm === "ML-DSA-44"
+      ? await getDeploymentMlDsaJwtKey()
+      : await getDeploymentJwtKey();
+  const header = { alg: algorithm, typ: "JWT", kid };
   const signingInput =
     base64UrlEncode(JSON.stringify(header)) +
     "." +
     base64UrlEncode(JSON.stringify(payload));
   const signature = await crypto.subtle.sign(
-    { name: "ECDSA", hash: "SHA-256" },
+    algorithm === "ML-DSA-44"
+      ? { name: "ML-DSA-44" }
+      : { name: "ECDSA", hash: "SHA-256" },
     privateKey,
     new TextEncoder().encode(signingInput),
   );
@@ -1917,10 +1941,84 @@ async function generateDeploymentJwtKey(): Promise<DeploymentJwtKey> {
   };
 }
 
+// Generated on the first use, and only when the instance signs ML-DSA tokens:
+// not every runtime's WebCrypto has ML-DSA.
+function getDeploymentMlDsaJwtKey() {
+  const convex = getConvexGlobal();
+  if (!convex.signJwtMlDsa) {
+    throw new Error(
+      "This `convexTest` instance has no ML-DSA-44 key. " +
+        "Create it with `convexTest({ signJwtMlDsa: true })`.",
+    );
+  }
+  convex.deploymentMlDsaJwtKey ??= generateDeploymentMlDsaJwtKey();
+  return convex.deploymentMlDsaJwtKey;
+}
+
+async function generateDeploymentMlDsaJwtKey(): Promise<DeploymentMlDsaJwtKey> {
+  let keyPair: CryptoKeyPair;
+  try {
+    keyPair = (await crypto.subtle.generateKey({ name: "ML-DSA-44" }, false, [
+      "sign",
+      "verify",
+    ])) as CryptoKeyPair;
+  } catch (cause) {
+    throw new Error(
+      "`signJwtMlDsa` needs a runtime whose WebCrypto supports ML-DSA-44, " +
+        "such as Node.js 24.7 or later.",
+      { cause },
+    );
+  }
+  // An ML-DSA public key is an `AKP` JWK whose `pub` is the raw key
+  // (RFC 9964).
+  const { pub } = (await crypto.subtle.exportKey(
+    "jwk",
+    keyPair.publicKey,
+  )) as JsonWebKey & { pub?: string };
+  if (pub === undefined) {
+    throw new Error("The runtime exported an ML-DSA-44 key without `pub`");
+  }
+  // Like the backend, use the key's RFC 9964 thumbprint as its `kid`: the
+  // required members in lexicographic order, with no whitespace.
+  const thumbprint = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(
+      JSON.stringify({ alg: "ML-DSA-44", kty: "AKP", pub }),
+    ),
+  );
+  const kid = base64UrlEncodeBytes(new Uint8Array(thumbprint));
+  return {
+    privateKey: keyPair.privateKey,
+    kid,
+    publicJwk: { kty: "AKP", alg: "ML-DSA-44", pub, kid, use: "sig" },
+  };
+}
+
 // What the backend serves at `${CONVEX_CLOUD_URL}/.well-known/jwks.json`.
 async function deploymentJwks(): Promise<DeploymentJwks> {
   const { publicJwk } = await getDeploymentJwtKey();
   return { keys: [{ ...publicJwk }] };
+}
+
+// What the backend serves at
+// `${CONVEX_CLOUD_URL}/.well-known/jwks.json?alg=ML-DSA-44`: the ML-DSA key
+// alone. The default key set never lists it.
+async function deploymentMlDsaJwks(): Promise<DeploymentMlDsaJwks> {
+  const { publicJwk } = await getDeploymentMlDsaJwtKey();
+  return { keys: [{ ...publicJwk }] };
+}
+
+function deploymentJwksFor(options?: {
+  alg?: unknown;
+}): Promise<DeploymentJwks | DeploymentMlDsaJwks> {
+  const alg = options?.alg ?? "ES256";
+  if (alg === "ES256") {
+    return deploymentJwks();
+  }
+  if (alg === "ML-DSA-44") {
+    return deploymentMlDsaJwks();
+  }
+  return Promise.reject(new Error('jwks: alg must be "ES256" or "ML-DSA-44"'));
 }
 
 // Runs a function that was scheduled, moving its `_scheduled_functions`
@@ -2650,11 +2748,15 @@ export type TestAppDefinition<
   /**
    * Create fresh test state and register the configured components. Additional
    * components can be registered using their helpers or `t.registerComponent`.
-   * `transactionLimits` has the same meaning as in `convexTest`.
+   * `transactionLimits` and `signJwtMlDsa` have the same meaning as in
+   * `convexTest`.
    */
   createTest(
     this: void,
-    options?: { transactionLimits?: Partial<TransactionMetrics> | boolean },
+    options?: {
+      transactionLimits?: Partial<TransactionMetrics> | boolean;
+      signJwtMlDsa?: boolean;
+    },
   ): TestConvex<SchemaDef>;
 };
 
@@ -2737,12 +2839,14 @@ export function defineTestApp<
         createTest(
           options: {
             transactionLimits?: Partial<TransactionMetrics> | boolean;
+            signJwtMlDsa?: boolean;
           } = {},
         ): TestConvex<SchemaDef> {
           const t = createConvexTest(
             schema,
             loadModule,
             options.transactionLimits ?? false,
+            options.signJwtMlDsa === true,
           );
           for (const [name, registration] of registrations) {
             const result = registration.register(t, name);
@@ -2965,8 +3069,25 @@ export type TestConvexForDataModel<DataModel extends GenericDataModel> = {
    *
    * const { payload } = await jwtVerify(token, createLocalJWKSet(await t.jwks()));
    * ```
+   *
+   * This set only ever holds the ES256 key. Pass `{ alg: "ML-DSA-44" }` for
+   * the key that verifies ML-DSA-44 tokens, like the backend's
+   * `/.well-known/jwks.json?alg=ML-DSA-44`. That set holds the ML-DSA key
+   * alone, and it needs `convexTest({ signJwtMlDsa: true })`.
+   *
+   * ```ts
+   * const { payload } = await jwtVerify(
+   *   token,
+   *   createLocalJWKSet(await t.jwks({ alg: "ML-DSA-44" })),
+   *   { algorithms: ["ML-DSA-44"] },
+   * );
+   * ```
    */
-  jwks(): Promise<DeploymentJwks>;
+  jwks(options?: { alg?: "ES256" }): Promise<DeploymentJwks>;
+  jwks(options: { alg: "ML-DSA-44" }): Promise<DeploymentMlDsaJwks>;
+  jwks(options?: {
+    alg?: "ES256" | "ML-DSA-44";
+  }): Promise<DeploymentJwks | DeploymentMlDsaJwks>;
 };
 
 /**
@@ -2984,6 +3105,25 @@ export type DeploymentJwk = {
   y: string;
   kid: string;
   alg: "ES256";
+  use: "sig";
+};
+
+/**
+ * The JSON Web Key Set that verifies ML-DSA-44 tokens, as returned by
+ * {@link TestConvexForDataModel.jwks} for `{ alg: "ML-DSA-44" }`.
+ */
+export type DeploymentMlDsaJwks = { keys: DeploymentMlDsaJwk[] };
+
+/**
+ * A public key that verifies ML-DSA-44 tokens signed by `ctx.auth.signJwt`,
+ * in the `AKP` key type of RFC 9964.
+ */
+export type DeploymentMlDsaJwk = {
+  kty: "AKP";
+  alg: "ML-DSA-44";
+  /** The raw public key, base64url-encoded. */
+  pub: string;
+  kid: string;
   use: "sig";
 };
 
@@ -3181,12 +3321,23 @@ type ConvexGlobal = {
   jsSyscall: (op: string, args: any) => Promise<any>;
   // Generated on the first `ctx.auth.signJwt` call.
   deploymentJwtKey: Promise<DeploymentJwtKey> | null;
+  // Whether `ctx.auth.signJwt` signs ML-DSA-44 tokens, as on a backend that
+  // has enabled it.
+  signJwtMlDsa: boolean;
+  // Generated on the first ML-DSA-44 token or key set, if `signJwtMlDsa`.
+  deploymentMlDsaJwtKey: Promise<DeploymentMlDsaJwtKey> | null;
 };
 
 type DeploymentJwtKey = {
   privateKey: CryptoKey;
   kid: string;
   publicJwk: DeploymentJwk;
+};
+
+type DeploymentMlDsaJwtKey = {
+  privateKey: CryptoKey;
+  kid: string;
+  publicJwk: DeploymentMlDsaJwk;
 };
 
 function getConvexGlobal(): ConvexGlobal {
@@ -3701,6 +3852,12 @@ export function convexTest<Schema extends GenericSchema>(
  *     - `false` (default): limits are not enforced
  *     - `true` or `{}`: enforce default Convex limits
  *     - `{ bytesRead: 1024 }`: override specific limits
+ *   - `signJwtMlDsa`: Whether `ctx.auth.signJwt` can sign ML-DSA-44 tokens.
+ *     - `false` (default): `algorithm: "ML-DSA-44"` is refused, as on a
+ *       backend that has not enabled it
+ *     - `true`: it signs them, with a key that `t.jwks({ alg: "ML-DSA-44" })`
+ *       lists. Needs a runtime whose WebCrypto supports ML-DSA-44, such as
+ *       Node.js 24.7 or later.
  *
  * Regardless of `transactionLimits`, a query may only call `.paginate()` once,
  * including nested query calls and component calls. Mutations may paginate
@@ -3718,6 +3875,7 @@ export function convexTest<Schema extends GenericSchema>(options: {
   /** For example `import.meta.glob("./**\/*.*s")` */
   modules?: Record<string, () => Promise<any>>;
   transactionLimits?: Partial<TransactionMetrics> | boolean;
+  signJwtMlDsa?: boolean;
 }): TestConvex<SchemaDefinition<Schema, boolean>>;
 export function convexTest<Schema extends GenericSchema>(
   schemaOrOptions?:
@@ -3726,11 +3884,13 @@ export function convexTest<Schema extends GenericSchema>(
         schema?: SchemaDefinition<Schema, boolean>;
         modules?: Record<string, () => Promise<any>>;
         transactionLimits?: Partial<TransactionMetrics> | boolean;
+        signJwtMlDsa?: boolean;
       },
   modules?: Record<string, () => Promise<any>>,
 ): TestConvex<SchemaDefinition<Schema, boolean>> {
   let schema: SchemaDefinition<Schema, boolean> | undefined = undefined;
   let limitsConfig: Partial<TransactionMetrics> | boolean = false;
+  let signJwtMlDsa = false;
 
   // Detect legacy API by checking for schema's "tables" property
   function isSchemaDefinition(
@@ -3750,20 +3910,28 @@ export function convexTest<Schema extends GenericSchema>(
     // convexTest(schema, modules?)
     schema = schemaOrOptions;
   } else {
-    // convexTest({ schema?, modules?, transactionLimits? })
+    // convexTest({ schema?, modules?, transactionLimits?, signJwtMlDsa? })
     const opts = schemaOrOptions;
     schema = opts.schema;
     modules = opts.modules;
     limitsConfig = opts.transactionLimits ?? false;
+    // Only `true` turns it on, so a mistyped value leaves it off.
+    signJwtMlDsa = opts.signJwtMlDsa === true;
   }
 
-  return createConvexTest(schema, moduleCache(modules), limitsConfig);
+  return createConvexTest(
+    schema,
+    moduleCache(modules),
+    limitsConfig,
+    signJwtMlDsa,
+  );
 }
 
 function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
   schema: SchemaDef | undefined,
   modules: ComponentInfo["modules"],
   limitsConfig: Partial<TransactionMetrics> | boolean,
+  signJwtMlDsa: boolean,
 ): TestConvex<SchemaDef> {
   const rootDb = new DatabaseFake(schema ?? null, ROOT_COMPONENT_PATH);
   const convexGlobal: ConvexGlobal = {
@@ -3779,6 +3947,8 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
     asyncSyscall: asyncSyscallImpl(),
     jsSyscall: jsSyscallImpl(),
     deploymentJwtKey: null,
+    signJwtMlDsa,
+    deploymentMlDsaJwtKey: null,
   };
   ensureGlobalProxy();
 
@@ -3815,7 +3985,8 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
   function testAccessor(auth: AuthFake, requestOptions: RequestOptions): any {
     return {
       ...wrapInContext(withAuth(auth, requestOptions)),
-      jwks: () => convexGlobalStorage.run(convexGlobal, deploymentJwks),
+      jwks: (options?: { alg?: unknown }) =>
+        convexGlobalStorage.run(convexGlobal, () => deploymentJwksFor(options)),
       withIdentity(identity: Partial<UserIdentity>) {
         const subject =
           identity.subject ?? "" + simpleHash(JSON.stringify(identity));
