@@ -50,7 +50,7 @@
     "convex": "1.51.1",
     "eslint": "10.16.0",
     "globals": "17.15.0",
-    "jose": "6.2.19",
+    "jose": "6.3.0",
     "pkg-pr-new": "0.0.95",
     "prettier": "3.10.2",
     "replace-in-file": "9.0.0",
