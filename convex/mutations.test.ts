@@ -184,6 +184,14 @@ test("insert then delete in subtransaction", async () => {
   expect(result).toEqual([]);
 });
 
+test("a write made while a nested query runs is kept", async () => {
+  const t = convexTest(schema);
+  const counts = await t.mutation(api.mutations.insertDuringNestedQuery, {});
+  const messages = await t.query(api.mutations.list);
+  expect(messages).toMatchObject([{ body: "hello", author: "sarah" }]);
+  expect(counts).toEqual([0, 0, 0, 0, 0]);
+});
+
 test("snapshot query does not see pending writes", async () => {
   const t = convexTest(schema);
   const result = await t.mutation(
