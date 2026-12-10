@@ -166,3 +166,22 @@ export const snapshotQueryDoesNotSeePendingWrites = mutation({
     return { withWrites, withoutWrites };
   },
 });
+
+export const writeDuringSnapshotQuery = mutation({
+  args: {},
+  handler: async (ctx): Promise<number> => {
+    await ctx.db.insert("messages", { body: "before", author: "sarah" });
+    const [stale] = await Promise.all([
+      ctx.runQuery(
+        internal.mutations.countMessages,
+        {},
+        { useStaleSnapshot: true },
+      ),
+      (async () => {
+        await ctx.db.query("messages").first();
+        await ctx.db.insert("messages", { body: "during", author: "sarah" });
+      })(),
+    ]);
+    return stale;
+  },
+});
