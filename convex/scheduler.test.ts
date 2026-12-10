@@ -113,6 +113,43 @@ describe("with fake timers", () => {
     expect(result).toMatchObject([]);
   });
 
+  test("mutation canceled after its timer fires does not run", async () => {
+    let loaded!: () => void;
+    let release!: () => void;
+    const loading = new Promise<void>((resolve) => (loaded = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const t = convexTest(schema, {
+      ...modules,
+      "./scheduler.ts": async () => {
+        loaded();
+        await released;
+        return await modules["./scheduler.ts"]();
+      },
+    });
+    const id = await t.mutation(async (ctx) => {
+      return await ctx.scheduler.runAfter(0, api.scheduler.add, {
+        body: "canceled",
+        author: "AI",
+      });
+    });
+    vi.runAllTimers();
+    await loading;
+    await t.mutation(async (ctx) => {
+      await ctx.scheduler.cancel(id);
+    });
+    release();
+    await t.finishInProgressScheduledFunctions();
+
+    const jobs = await t.run(async (ctx) =>
+      ctx.db.system.query("_scheduled_functions").collect(),
+    );
+    expect(jobs).toMatchObject([{ state: { kind: "canceled" } }]);
+    const messages = await t.run(async (ctx) =>
+      ctx.db.query("messages").collect(),
+    );
+    expect(messages).toEqual([]);
+  });
+
   // setTimeout can't wait longer than 2^31-1 ms (about 24.8 days).
   const thirtyDays = 30 * 24 * 60 * 60 * 1000;
 
