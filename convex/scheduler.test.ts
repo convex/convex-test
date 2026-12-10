@@ -118,11 +118,14 @@ describe("with fake timers", () => {
     let release!: () => void;
     const loading = new Promise<void>((resolve) => (loaded = resolve));
     const released = new Promise<void>((resolve) => (release = resolve));
+    let scheduled = false;
     const t = convexTest(schema, {
       ...modules,
       "./scheduler.ts": async () => {
-        loaded();
-        await released;
+        if (scheduled) {
+          loaded();
+          await released;
+        }
         return await modules["./scheduler.ts"]();
       },
     });
@@ -132,6 +135,7 @@ describe("with fake timers", () => {
         author: "AI",
       });
     });
+    scheduled = true;
     vi.runAllTimers();
     await loading;
     await t.mutation(async (ctx) => {
