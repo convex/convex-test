@@ -2260,6 +2260,8 @@ function asyncSyscallImpl() {
         const functionPath = getFunctionPathFromAddress(functionAddress);
         // Load the component eagerly so a missing registration fails here.
         getComponentInfo(functionPath.componentPath);
+        // Like the backend, refuse to schedule a function that doesn't exist.
+        await resolveFunction(functionPath, "any");
         // Convert args to a Convex value before storing them or passing them to the function
         const parsedArgs = jsonToConvex(fnArgs);
         // Scheduled arguments cannot contain pending values
