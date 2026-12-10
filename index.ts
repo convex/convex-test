@@ -979,6 +979,20 @@ function tableNameFromId(id: string) {
   return id.slice(match[0].length);
 }
 
+// Like the backend's `system_table_guard`, `ctx.db` reaches only user tables
+// and `ctx.db.system` only system tables.
+function systemTableGuard(table: string | null, isSystem: boolean) {
+  if (table === null) {
+    return;
+  }
+  if (isSystem && !table.startsWith("_")) {
+    throw new Error("User tables cannot be accessed with db.system.");
+  }
+  if (!isSystem && table.startsWith("_")) {
+    throw new Error("System tables can only be accessed with db.system.");
+  }
+}
+
 // Reverses `serializeConvexErrorData` from `convex/server/impl/registration_impl`,
 // which `invokeFunction` applies to every ConvexError thrown from a Convex
 // function. In production the HTTP client deserializes `.data` via
@@ -2021,7 +2035,8 @@ function asyncSyscallImpl() {
     }
     switch (op) {
       case "1.0/get": {
-        const { table, id } = args;
+        const { table, id, isSystem } = args;
+        systemTableGuard(tableNameFromId(id), isSystem === true);
         tracker?.trackIndexRange();
         const doc = getAndTrack(table, id);
         return JSON.stringify(convexToJson(doc));
@@ -2076,12 +2091,14 @@ function asyncSyscallImpl() {
         );
       }
       case "1.0/insert": {
+        systemTableGuard(args.table, false);
         const _id = db.insert(args.table, jsonToConvex(args.value));
         tracker?.trackWrite(getConvexSize(db.get(args.table, _id)));
         return JSON.stringify({ _id });
       }
       case "1.0/shallowMerge": {
         const { table, id, value } = args;
+        systemTableGuard(tableNameFromId(id), false);
         getAndTrack(table, id);
         db.patch(table, id, value);
         tracker?.trackWrite(getConvexSize(db.get(table, id)));
@@ -2089,6 +2106,7 @@ function asyncSyscallImpl() {
       }
       case "1.0/replace": {
         const { table, id, value } = args;
+        systemTableGuard(tableNameFromId(id), false);
         getAndTrack(table, id);
         db.replace(table, id, value);
         tracker?.trackWrite(getConvexSize(db.get(table, id)));
@@ -2096,6 +2114,7 @@ function asyncSyscallImpl() {
       }
       case "1.0/remove": {
         const { table, id } = args;
+        systemTableGuard(tableNameFromId(id), false);
         getAndTrack(table, id);
         db.delete(table, id);
         tracker?.trackWrite(0);
