@@ -64,6 +64,13 @@ export const queryWithObjectValidatorArgs = query({
   },
 });
 
+export const queryWithNestedObjectArg = query({
+  args: { a: v.object({ b: v.number() }) },
+  handler: () => {
+    return "ok";
+  },
+});
+
 export const queryWithAnyArgs = query({
   args: v.any(),
   handler: () => {
