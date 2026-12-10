@@ -550,6 +550,10 @@ class DatabaseFake {
     return id;
   }
 
+  cleanupQuery(queryId: QueryId) {
+    delete this._queryResults[queryId];
+  }
+
   queryNext(queryId: QueryId) {
     const results = this._queryResults[queryId];
     if (results === undefined) {
@@ -1631,6 +1635,7 @@ function syscallImpl() {
         return JSON.stringify({ queryId });
       }
       case "1.0/queryCleanup": {
+        db.cleanupQuery(args.queryId);
         return JSON.stringify({});
       }
       case "1.0/db/normalizeId": {
@@ -2448,6 +2453,7 @@ function asyncSyscallImpl() {
           }
           count += 1;
         }
+        db.cleanupQuery(queryId);
         return JSON.stringify(count);
       }
       case "1.0/auditLog": {
