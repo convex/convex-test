@@ -90,6 +90,17 @@ export const cancelAction = action({
   },
 });
 
+export const cancelSelfThenThrow = action({
+  args: {},
+  handler: async (ctx) => {
+    const { scheduledFunctionId } = await ctx.meta.getRequestMetadata();
+    await ctx.scheduler.cancel(
+      scheduledFunctionId as Id<"_scheduled_functions">,
+    );
+    throw new Error("canceled, then failed");
+  },
+});
+
 /// many scheduled functions
 
 export const actionSchedulingActionNTimes = action({

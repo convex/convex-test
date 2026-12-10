@@ -1982,6 +1982,14 @@ async function runScheduledFunction({
       } catch (error) {
         console.error(`Error when running scheduled function ${name}`, error);
         await withAuth().runInComponent(componentPath, async () => {
+          // Like the backend, a job canceled while it ran stays canceled.
+          const job = db.get(
+            "_scheduled_functions",
+            jobId,
+          ) as ScheduledFunction;
+          if (job.state.kind === "canceled") {
+            return;
+          }
           db.patch("_scheduled_functions", jobId, {
             state: { kind: "failed" },
             completedTime: Date.now(),
