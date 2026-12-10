@@ -48,6 +48,7 @@ import {
   CommitTsPlaceholder,
   GenericId,
   JSONValue,
+  Validator,
   Value,
   compareValues,
   convexToJson,
@@ -3002,6 +3003,14 @@ export type TestConvexRoot<DataModel extends GenericDataModel> = {
     componentPath: string,
     schema: SchemaDefinition<GenericSchema, boolean>,
     glob: Record<string, () => Promise<any>>,
+    options?: {
+      /**
+       * Env bindings for the component, in place of the ones its parent's
+       * `convex.config` passes to `use()`. Takes the same values as `use()`,
+       * with function references resolved in the parent.
+       */
+      env?: Record<string, unknown>;
+    },
   ) => ComponentApi;
 } & TestConvexForDataModel<DataModel>;
 
@@ -3120,7 +3129,17 @@ function findModulesRoot(modulesPaths: string[], userProvidedModules: boolean) {
 type ComponentInfo = {
   db: DatabaseFake;
   modules: ReturnType<typeof moduleCache>;
+  // Env bindings in place of the ones the parent's `convex.config` passes.
+  envOverride?: Record<string, unknown>;
+  // Resolved before the next call from the test; null until then.
+  env: Record<string, EnvBinding> | null;
 };
+
+// What a component's `process.env[name]` reads, like the backend's
+// `LoadedEnvBinding`: a value (a function binding is its handle), or a
+// deployment env var that an app-level `app.env.NAME` binding points to.
+type EnvBinding =
+  { type: "value"; value: string } | { type: "deploymentEnvVar"; name: string };
 
 type FunctionPath = {
   // e.g. "aggregate"
@@ -3771,6 +3790,7 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
       [ROOT_COMPONENT_PATH]: {
         db: rootDb,
         modules,
+        env: {},
       },
     },
     transactionManager: new TransactionManager(limitsConfig),
@@ -3781,6 +3801,7 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
     deploymentJwtKey: null,
   };
   ensureGlobalProxy();
+  overlayComponentEnv();
 
   // Wrap all function properties to run within this test's ALS context.
   function wrapInContext<T extends Record<string, unknown>>(obj: T): T {
@@ -3790,7 +3811,10 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
       result[key] =
         typeof val === "function"
           ? (...args: any[]) =>
-              convexGlobalStorage.run(convexGlobal, () => val(...args))
+              convexGlobalStorage.run(convexGlobal, async () => {
+                await resolveComponentEnvs();
+                return await val(...args);
+              })
           : val;
     }
     return result;
@@ -3800,10 +3824,13 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
     componentPath: string,
     schema: SchemaDefinition<GenericSchema, boolean>,
     glob: Record<string, () => Promise<any>>,
+    options?: { env?: Record<string, unknown> },
   ) {
-    const componentInfo = {
+    const componentInfo: ComponentInfo = {
       db: new DatabaseFake(schema, componentPath),
       modules: moduleCache(glob),
+      envOverride: options?.env,
+      env: null,
     };
     convexGlobal.components[componentPath] = componentInfo;
     return componentsGeneric()[componentPath] as unknown as ComponentApi;
@@ -4548,6 +4575,250 @@ function validateReturnValue(
       );
     }
   }
+}
+
+// Convex versions before the `use()` fallback for definitions evaluated
+// outside the Convex runtime can't load a `convex.config` that installs a
+// component.
+const UNREADABLE_CONFIG = Symbol("unreadable convex.config");
+
+// The default export of a component's (or the app's) `convex.config`, if its
+// modules include one.
+async function loadComponentDefinition(componentPath: string): Promise<any> {
+  try {
+    return (await getModulesForComponent(componentPath)("convex.config"))
+      .default;
+  } catch (e) {
+    const message = (e as Error).message;
+    if (message.startsWith("Could not find module for:")) {
+      return undefined;
+    }
+    if (message.includes("required componentDefinitionPath property")) {
+      return UNREADABLE_CONFIG;
+    }
+    const owner =
+      componentPath === ROOT_COMPONENT_PATH
+        ? "the app"
+        : `component ${componentPath}`;
+    throw new Error(
+      `Could not load the convex.config of ${owner}: ${(e as Error).message}`,
+      { cause: e },
+    );
+  }
+}
+
+function parentComponentPath(componentPath: string) {
+  const index = componentPath.lastIndexOf("/");
+  return index === -1 ? ROOT_COMPONENT_PATH : componentPath.slice(0, index);
+}
+
+/**
+ * Resolve the env bindings of components registered since the last call, as a
+ * push does, parents first so that `component.env.NAME` bindings can chain.
+ */
+async function resolveComponentEnvs() {
+  const components = getConvexGlobal().components;
+  const pending = Object.keys(components)
+    .filter((componentPath) => components[componentPath].env === null)
+    .sort((a, b) => a.split("/").length - b.split("/").length);
+  for (const componentPath of pending) {
+    components[componentPath].env = await resolveComponentEnv(componentPath);
+  }
+}
+
+async function resolveComponentEnv(
+  componentPath: string,
+): Promise<Record<string, EnvBinding>> {
+  const components = getConvexGlobal().components;
+  const parentPath = parentComponentPath(componentPath);
+  const name = componentPath.slice(
+    parentPath === ROOT_COMPONENT_PATH ? 0 : parentPath.length + 1,
+  );
+  const definition = await loadComponentDefinition(componentPath);
+  // `json` is internal to the validator classes.
+  const validators:
+    | Record<string, Validator<any, any, any> & { json: ValidatorJSON }>
+    | undefined =
+    definition === UNREADABLE_CONFIG ? undefined : definition?._env;
+  let bindings = components[componentPath].envOverride;
+  let parentUnreadable = false;
+  if (bindings === undefined && components[parentPath] !== undefined) {
+    let parent = await loadComponentDefinition(parentPath);
+    if (parent === UNREADABLE_CONFIG) {
+      parentUnreadable = true;
+      parent = undefined;
+    }
+    const instantiation = (
+      parent?._childComponents as [string, unknown, any][] | undefined
+    )?.find(([childName]) => childName === name);
+    bindings = instantiation?.[2] ?? undefined;
+  }
+  const invalid = (message: string) =>
+    new Error(`Component ${componentPath} ${message}`);
+  const env: Record<string, EnvBinding> = {};
+  for (const [envName, binding] of Object.entries(bindings ?? {})) {
+    if (binding === undefined) {
+      continue;
+    }
+    const validator = validators?.[envName];
+    if (validators !== undefined && validator === undefined) {
+      throw invalid(`has no env var named "${envName}"`);
+    }
+    if (typeof binding === "string") {
+      if (validator !== undefined) {
+        try {
+          validateValidator(validator.json, binding);
+        } catch {
+          throw invalid(
+            `has an invalid value for env var "${envName}": expected ${JSON.stringify(validator.json)}`,
+          );
+        }
+      }
+      env[envName] = { type: "value", value: binding };
+    } else if (typeof (binding as any)?.__envVarRef === "string") {
+      const parentName: string = (binding as any).__envVarRef;
+      if (parentPath === ROOT_COMPONENT_PATH) {
+        env[envName] = { type: "deploymentEnvVar", name: parentName };
+      } else {
+        // Unset when the parent's own (optional) binding is unset.
+        const parentBinding = components[parentPath]?.env?.[parentName];
+        if (parentBinding !== undefined) {
+          env[envName] = parentBinding;
+        }
+      }
+    } else {
+      if (validator !== undefined && validator.kind !== "function") {
+        throw invalid(
+          `env var "${envName}" is declared as ${JSON.stringify(validator.json)}, so it can't be bound to a function reference`,
+        );
+      }
+      const functionPath = await resolveEnvFunctionReference(
+        binding,
+        componentPath,
+        parentPath,
+        (message) => invalid(`env var "${envName}" ${message}`),
+      );
+      env[envName] = {
+        type: "value",
+        value: createFunctionHandle(functionPath),
+      };
+    }
+  }
+  for (const [envName, validator] of Object.entries(validators ?? {})) {
+    if (validator.isOptional !== "optional" && env[envName] === undefined) {
+      throw invalid(
+        `is missing required env var "${envName}"` +
+          (parentUnreadable
+            ? ". This version of convex can't read the env its parent's convex.config passes outside the Convex runtime, so pass it with the `env` option of `registerComponent`."
+            : ""),
+      );
+    }
+  }
+  return env;
+}
+
+/**
+ * Resolve a function reference bound to a `v.function()` env var like the
+ * backend does: a function of the parent (of any visibility), or a public
+ * function of a sibling component.
+ */
+async function resolveEnvFunctionReference(
+  binding: unknown,
+  componentPath: string,
+  parentPath: string,
+  invalid: (message: string) => Error,
+): Promise<FunctionPath> {
+  let address;
+  try {
+    address = getFunctionAddress(binding as any);
+  } catch {
+    throw invalid(
+      "must be a string, an env var reference, or a function reference",
+    );
+  }
+  if (address.name !== undefined) {
+    const functionPath = { componentPath: parentPath, udfPath: address.name };
+    try {
+      await resolveFunction(functionPath, "any");
+    } catch {
+      throw invalid(`references ${address.name}, which doesn't exist`);
+    }
+    return functionPath;
+  }
+  if (address.reference === undefined) {
+    throw invalid(
+      "must be a string, an env var reference, or a function reference",
+    );
+  }
+  // "_reference/childComponent/{sibling}/{module path...}/{function}"
+  const [, , sibling, ...attributes] = address.reference.split("/");
+  const siblingPath =
+    parentPath === ROOT_COMPONENT_PATH ? sibling : `${parentPath}/${sibling}`;
+  if (siblingPath === componentPath) {
+    throw invalid("references its own component");
+  }
+  if (getConvexGlobal().components[siblingPath] === undefined) {
+    throw invalid(`references unknown sibling component ${sibling}`);
+  }
+  if (attributes.length < 2) {
+    throw invalid(
+      "must be bound to a single function, not a component or namespace",
+    );
+  }
+  const functionPath = {
+    componentPath: siblingPath,
+    udfPath: `${attributes.slice(0, -1).join("/")}:${attributes.at(-1)}`,
+  };
+  let resolved;
+  try {
+    resolved = await resolveFunction(functionPath, "any");
+  } catch {
+    resolved = undefined;
+  }
+  if (resolved === undefined || resolved.isInternal) {
+    throw invalid(
+      `references a function that component ${sibling} doesn't export`,
+    );
+  }
+  return functionPath;
+}
+
+/**
+ * Make a component's env bindings visible to its functions through
+ * `process.env`, which generated `env` exports hold. Names a component has no
+ * binding for still read the test's own `process.env`.
+ */
+let overlaidEnv: object | null = null;
+function overlayComponentEnv() {
+  if (typeof process === "undefined" || process.env === overlaidEnv) {
+    return;
+  }
+  const binding = (property: string | symbol) => {
+    const componentPath = executionContextStorage.getStore()?.componentPath;
+    if (
+      typeof property !== "string" ||
+      componentPath === undefined ||
+      componentPath === ROOT_COMPONENT_PATH
+    ) {
+      return undefined;
+    }
+    return convexGlobalStorage.getStore()?.components[componentPath]?.env?.[
+      property
+    ];
+  };
+  overlaidEnv = new Proxy(process.env, {
+    get(target, property) {
+      const b = binding(property);
+      if (b === undefined) {
+        return Reflect.get(target, property);
+      }
+      return b.type === "value" ? b.value : target[b.name];
+    },
+    has(target, property) {
+      return binding(property) !== undefined || Reflect.has(target, property);
+    },
+  });
+  process.env = overlaidEnv as NodeJS.ProcessEnv;
 }
 
 function createFunctionHandle(functionPath: FunctionPath) {
