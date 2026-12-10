@@ -1983,7 +1983,10 @@ async function runScheduledFunction({
         console.error(`Error when running scheduled function ${name}`, error);
         await withAuth().runInComponent(componentPath, async () => {
           db.patch("_scheduled_functions", jobId, {
-            state: { kind: "failed" },
+            state: {
+              kind: "failed",
+              error: error instanceof Error ? error.message : String(error),
+            },
             completedTime: Date.now(),
           });
         });
