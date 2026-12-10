@@ -321,6 +321,49 @@ describe("with fake timers", () => {
     expect(result).toMatchObject([]);
   });
 
+  test("canceling a scheduled function clears its timer", async () => {
+    const t = convexTest(schema);
+    const id = await t.mutation(api.scheduler.mutationSchedulingAction, {
+      delayMs: dayMs,
+      body: "canceled",
+    });
+    expect(vi.getTimerCount()).toBe(1);
+    await t.mutation(api.scheduler.cancel, { id });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("a schedule that rolls back leaves no timer", async () => {
+    const t = convexTest(schema);
+    await expect(
+      t.mutation(async (ctx) => {
+        await ctx.scheduler.runAfter(dayMs, api.scheduler.add, {
+          body: "rolled back",
+          author: "AI",
+        });
+        throw new Error("roll back");
+      }),
+    ).rejects.toThrow("roll back");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("a cancel that rolls back leaves the function to run", async () => {
+    const t = convexTest(schema);
+    const id = await t.mutation(api.scheduler.mutationSchedulingAction, {
+      delayMs: 10000,
+      body: "kept",
+    });
+    await expect(
+      t.mutation(async (ctx) => {
+        await ctx.scheduler.cancel(id);
+        throw new Error("roll back");
+      }),
+    ).rejects.toThrow("roll back");
+    vi.runAllTimers();
+    await t.finishInProgressScheduledFunctions();
+    const jobs = await t.query(internal.scheduler.jobs);
+    expect(jobs).toMatchObject([{ state: { kind: "success" } }]);
+  });
+
   test("failed scheduled function", async () => {
     const t = convexTest(schema);
     await t.mutation(api.scheduler.mutationSchedulingAction, {

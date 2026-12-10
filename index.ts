@@ -2288,10 +2288,9 @@ function asyncSyscallImpl() {
         // the scheduled function starts as a fresh top-level execution
         // rather than inheriting a stale parent lock.
         nestedTxStorage.exit(() => {
-          scheduler.timerScheduled();
-          frameworkSetLongTimeout(
+          const clear = frameworkSetLongTimeout(
             () => {
-              scheduler.timerFired();
+              scheduler.timerFired(jobId);
               const promise = convexGlobalStorage
                 .run(capturedGlobal, () =>
                   runScheduledFunction({
@@ -2312,6 +2311,7 @@ function asyncSyscallImpl() {
             // wall clock, not the scheduling transaction's pinned time.
             Math.max(0, tsInSecs * 1000 - frameworkNow()),
           );
+          scheduler.timerScheduled(jobId, db, clear);
         });
         return JSON.stringify(convexToJson(jobId));
       }
@@ -2326,6 +2326,7 @@ function asyncSyscallImpl() {
           db.patch("_scheduled_functions", args.id, {
             state: { kind: "canceled" },
           });
+          getConvexGlobal().scheduler.touched(args.id);
         });
         return JSON.stringify({});
       }
@@ -2359,6 +2360,7 @@ function asyncSyscallImpl() {
           return JSON.stringify(null);
         }
         db.patch("_scheduled_functions", id, { state: { kind: "canceled" } });
+        getConvexGlobal().scheduler.touched(id);
         return JSON.stringify({});
       }
       case "1.0/storageDelete": {
@@ -3285,15 +3287,21 @@ function frameworkSetTimeout(
 // short ones do.
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
-function frameworkSetLongTimeout(cb: () => void, ms: number): void {
-  if (ms <= MAX_TIMER_DELAY_MS) {
-    frameworkSetTimeout(cb, ms);
-    return;
-  }
-  frameworkSetTimeout(
-    () => frameworkSetLongTimeout(cb, ms - MAX_TIMER_DELAY_MS),
-    MAX_TIMER_DELAY_MS,
-  );
+// Returns a function that clears whichever step is armed.
+function frameworkSetLongTimeout(cb: () => void, ms: number): () => void {
+  let timer: ReturnType<typeof setTimeout>;
+  const arm = (remaining: number) => {
+    timer =
+      remaining <= MAX_TIMER_DELAY_MS
+        ? frameworkSetTimeout(cb, remaining)
+        : frameworkSetTimeout(
+            () => arm(remaining - MAX_TIMER_DELAY_MS),
+            MAX_TIMER_DELAY_MS,
+          );
+  };
+  arm(ms);
+  return () =>
+    globalOverridesStorage.exit(() => globalThis.clearTimeout(timer));
 }
 
 // Globals that the real Convex runtime does not provide inside queries and
@@ -3463,13 +3471,45 @@ class Scheduler {
   // so `finishAllScheduledFunctions` uses this to know whether to keep
   // yielding instead of returning early.
   private _pendingTimerCount = 0;
+  private _armed: Map<string, { db: DatabaseFake; clear: () => void }> =
+    new Map();
+  // Jobs scheduled or canceled since the outermost transaction began; their
+  // timers are settled when it ends, since a nested rollback can undo either.
+  private _touched: Set<string> = new Set();
 
-  timerScheduled() {
+  timerScheduled(jobId: string, db: DatabaseFake, clear: () => void) {
     this._pendingTimerCount += 1;
+    this._armed.set(jobId, { db, clear });
+    this._touched.add(jobId);
   }
 
-  timerFired() {
+  timerFired(jobId: string) {
     this._pendingTimerCount -= 1;
+    this._armed.delete(jobId);
+  }
+
+  touched(jobId: string) {
+    this._touched.add(jobId);
+  }
+
+  // A timer stays armed only for a job that is still pending: a canceled job
+  // or one whose scheduling rolled back never runs.
+  settle() {
+    for (const jobId of this._touched) {
+      const armed = this._armed.get(jobId);
+      if (armed === undefined) {
+        continue;
+      }
+      const job = armed.db.get(
+        "_scheduled_functions",
+        jobId as GenericId<"_scheduled_functions">,
+      ) as ScheduledFunction | null;
+      if (job === null || job.state.kind !== "pending") {
+        armed.clear();
+        this.timerFired(jobId);
+      }
+    }
+    this._touched.clear();
   }
 
   anyPendingTimers(): boolean {
@@ -3647,6 +3687,7 @@ class TransactionManager {
       this._waitOnCurrentFunction = null;
       this._markTransactionDone();
       this._markTransactionDone = null;
+      getConvexGlobal().scheduler.settle();
     }
   }
 
