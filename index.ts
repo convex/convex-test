@@ -2877,6 +2877,18 @@ export type TestConvexForDataModel<DataModel extends GenericDataModel> = {
   ) => Promise<Output>;
 
   /**
+   * Like {@link run}, in the database of the component registered at
+   * `componentPath`.
+   */
+  runInComponent: <
+    Output,
+    ComponentDataModel extends GenericDataModel = GenericDataModel,
+  >(
+    componentPath: string,
+    func: (ctx: GenericMutationCtx<ComponentDataModel>) => Promise<Output>,
+  ) => Promise<Output>;
+
+  /**
    * Call an HTTP action.
    *
    * @param path The request URL's path and optional query and fragment.

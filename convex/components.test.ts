@@ -31,6 +31,18 @@ test("direct call", async () => {
   expect(counts).toEqual([3, 0]);
 });
 
+test("runInComponent reads the component's database", async () => {
+  const t = testWithCounter();
+  await t.mutation(components.counter.public.add, {
+    name: "beans",
+    count: 3,
+  });
+  const names = await t.runInComponent("counter", async (ctx) =>
+    (await ctx.db.query("counters").collect()).map((doc) => doc.name),
+  );
+  expect(names).toContain("beans");
+});
+
 test("generated attributes", async () => {
   const t = testWithCounter();
   const x = await t.action(internal.component.directCall);
