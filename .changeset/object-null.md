@@ -3,4 +3,4 @@
 ---
 
 `null` for a `v.object` value fails with a validator error instead of a
-TypeError.
+TypeError (#257).
