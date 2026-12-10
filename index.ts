@@ -2001,10 +2001,30 @@ async function runScheduledFunction({
         }
         db.patch("_scheduled_functions", jobId, {
           state: { kind: "success" },
+          completedTime: Date.now(),
         });
       });
     }),
   );
+}
+
+// Like the backend, canceling a job that already finished leaves it as is.
+function cancelScheduledFunction(
+  db: DatabaseFake,
+  id: GenericId<"_scheduled_functions">,
+) {
+  const job = db.get("_scheduled_functions", id) as ScheduledFunction | null;
+  if (
+    job !== null &&
+    job.state.kind !== "pending" &&
+    job.state.kind !== "inProgress"
+  ) {
+    return;
+  }
+  db.patch("_scheduled_functions", id, {
+    state: { kind: "canceled" },
+    completedTime: Date.now(),
+  });
 }
 
 function asyncSyscallImpl() {
@@ -2319,13 +2339,11 @@ function asyncSyscallImpl() {
         // TODO: Match the remaining backend cancellation semantics: tasks
         // scheduled after cancellation, including through nested calls, should
         // start canceled. A canceled action should stay canceled if it later
-        // throws, and canceling a terminal job should leave its state unchanged.
+        // throws.
         await withAuth().run(async () => {
           // Actions may cancel their own job; only mutation cancellation
           // checks the scheduled request ID.
-          db.patch("_scheduled_functions", args.id, {
-            state: { kind: "canceled" },
-          });
+          cancelScheduledFunction(db, args.id);
         });
         return JSON.stringify({});
       }
@@ -2358,7 +2376,7 @@ function asyncSyscallImpl() {
           );
           return JSON.stringify(null);
         }
-        db.patch("_scheduled_functions", id, { state: { kind: "canceled" } });
+        cancelScheduledFunction(db, id);
         return JSON.stringify({});
       }
       case "1.0/storageDelete": {
