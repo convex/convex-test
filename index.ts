@@ -1578,7 +1578,7 @@ function validateValidator(validator: ValidatorJSON, value: any) {
       return;
     }
     case "object": {
-      if (typeof value !== "object") {
+      if (typeof value !== "object" || value === null) {
         throw new Error(
           `Validator error: Expected \`object\`, got \`${value}\``,
         );
