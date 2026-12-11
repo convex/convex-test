@@ -1954,6 +1954,7 @@ async function runScheduledFunction({
   };
   await requestMetadataStorage.run(requestMetadata, () =>
     authStorage.run(new AuthFake(), async () => {
+      let isAction = false;
       const canceled = await withAuth().runInComponent(
         componentPath,
         async () => {
@@ -1968,9 +1969,15 @@ async function runScheduledFunction({
               `\`convexTest\` invariant error: Unexpected scheduled function state when starting it: ${job.state.kind}`,
             );
           }
-          db.patch("_scheduled_functions", jobId, {
-            state: { kind: "inProgress" },
-          });
+          // Like a deployment, only actions are `inProgress`: a mutation is
+          // atomic, so it stays `pending` until it commits.
+          isAction = !!(await resolveFunction(functionPath, "any")).func
+            .isAction;
+          if (isAction) {
+            db.patch("_scheduled_functions", jobId, {
+              state: { kind: "inProgress" },
+            });
+          }
           return false;
         },
       );
@@ -1994,7 +2001,7 @@ async function runScheduledFunction({
         if (job.state.kind === "canceled") {
           return;
         }
-        if (job.state.kind !== "inProgress") {
+        if (job.state.kind !== (isAction ? "inProgress" : "pending")) {
           throw new Error(
             `\`convexTest\` invariant error: Unexpected scheduled function state after it finished running: ${job.state.kind}`,
           );
