@@ -1954,7 +1954,13 @@ async function runScheduledFunction({
   };
   await requestMetadataStorage.run(requestMetadata, () =>
     authStorage.run(new AuthFake(), async () => {
-      let isAction = false;
+      // Like a deployment, only actions are `inProgress`: a mutation is
+      // atomic, so it stays `pending` until it commits. A function that
+      // can't be resolved still fails in the call below.
+      const isAction = await resolveFunction(functionPath, "any").then(
+        ({ func }) => !!func.isAction,
+        () => false,
+      );
       const canceled = await withAuth().runInComponent(
         componentPath,
         async () => {
@@ -1969,10 +1975,6 @@ async function runScheduledFunction({
               `\`convexTest\` invariant error: Unexpected scheduled function state when starting it: ${job.state.kind}`,
             );
           }
-          // Like a deployment, only actions are `inProgress`: a mutation is
-          // atomic, so it stays `pending` until it commits.
-          isAction = !!(await resolveFunction(functionPath, "any")).func
-            .isAction;
           if (isAction) {
             db.patch("_scheduled_functions", jobId, {
               state: { kind: "inProgress" },
