@@ -1,6 +1,13 @@
 import { v } from "convex/values";
-import { api } from "./_generated/api";
-import { action, internalQuery, mutation, query } from "./_generated/server";
+import { api, internal } from "./_generated/api";
+import {
+  action,
+  internalAction,
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+} from "./_generated/server";
 import { Id } from "./_generated/dataModel";
 
 export const list = internalQuery({
@@ -193,5 +200,28 @@ export const listPublic = query({
   args: {},
   handler: async (ctx) => {
     return await ctx.db.query("messages").collect();
+  },
+});
+
+/// state of the running scheduled function's own job
+
+export const recordOwnJobState = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const { scheduledFunctionId } = await ctx.meta.getRequestMetadata();
+    const job = await ctx.db.system.get(
+      scheduledFunctionId as Id<"_scheduled_functions">,
+    );
+    await ctx.db.insert("messages", {
+      body: job!.state.kind,
+      author: "job",
+    });
+  },
+});
+
+export const actionRecordingOwnJobState = internalAction({
+  args: {},
+  handler: async (ctx) => {
+    await ctx.runMutation(internal.scheduler.recordOwnJobState, {});
   },
 });
