@@ -194,6 +194,16 @@ test("snapshot query does not see pending writes", async () => {
   expect(result).toEqual({ withWrites: 1, withoutWrites: 0 });
 });
 
+test("a write made while a snapshot query runs is kept", async () => {
+  const t = convexTest(schema);
+  const stale = await t.mutation(api.mutations.writeDuringSnapshotQuery, {});
+  expect(stale).toEqual(0);
+  const bodies = await t.run(async (ctx) =>
+    (await ctx.db.query("messages").collect()).map(({ body }) => body),
+  );
+  expect(bodies).toEqual(["before", "during"]);
+});
+
 test("snapshot query sees previously committed writes", async () => {
   const t = convexTest(schema);
   // First, commit a message
