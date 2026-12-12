@@ -96,6 +96,26 @@ describe("with fake timers", () => {
     }
   });
 
+  test("running scheduled mutation is pending, action is inProgress", async () => {
+    const t = convexTest(schema);
+    await t.mutation(async (ctx) => {
+      await ctx.scheduler.runAfter(0, internal.scheduler.recordOwnJobState, {});
+      await ctx.scheduler.runAfter(
+        0,
+        internal.scheduler.actionRecordingOwnJobState,
+        {},
+      );
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const messages = await t.query(internal.scheduler.list);
+    expect(messages.map((m) => m.body)).toEqual(["pending", "inProgress"]);
+    const jobs = await t.query(internal.scheduler.jobs);
+    expect(jobs).toMatchObject([
+      { state: { kind: "success" } },
+      { state: { kind: "success" } },
+    ]);
+  });
+
   test("cancel mutation", async () => {
     const t = convexTest(schema);
     const id = await t.mutation(api.scheduler.mutationSchedulingAction, {
