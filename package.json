@@ -1,6 +1,6 @@
 {
   "name": "convex-test",
-  "version": "0.0.76",
+  "version": "0.0.77",
   "description": "A JS mock of the Convex backend for testing your Convex functions.",
   "keywords": [
     "test",
