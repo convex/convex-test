@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.77
+
+### Patch Changes
+
+- Keep functions scheduled more than ~24.8 days ahead pending until their time instead of running them almost immediately ([#181](https://github.com/convex/convex-test/issues/181))
+
 ## 0.0.76
 
 ### Patch Changes
