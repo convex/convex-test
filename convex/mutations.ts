@@ -140,6 +140,33 @@ export const insertThenDeleteInSubtransaction = mutation({
   },
 });
 
+export const countsAcrossReads = internalQuery({
+  args: {},
+  handler: async (ctx): Promise<number[]> => {
+    const counts = [];
+    for (let i = 0; i < 5; i++) {
+      counts.push((await ctx.db.query("messages").collect()).length);
+    }
+    return counts;
+  },
+});
+
+export const insertDuringNestedQuery = mutation({
+  args: {},
+  handler: async (ctx): Promise<number[]> => {
+    const [counts] = await Promise.all([
+      ctx.runQuery(internal.mutations.countsAcrossReads),
+      (async () => {
+        for (let i = 0; i < 3; i++) {
+          await ctx.db.query("messages").first();
+        }
+        await ctx.db.insert("messages", { body: "hello", author: "sarah" });
+      })(),
+    ]);
+    return counts;
+  },
+});
+
 export const countMessages = internalQuery({
   args: {},
   handler: async (ctx): Promise<number> => {

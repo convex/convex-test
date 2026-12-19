@@ -2007,7 +2007,30 @@ async function runScheduledFunction({
   );
 }
 
+// Like the backend, a function's own syscalls wait for its nested
+// `ctx.runQuery` / `ctx.runMutation` calls, which hold its lock, so they
+// never read or write inside a nested call's transaction.
 function asyncSyscallImpl() {
+  const impl = asyncSyscallDispatch();
+  return async (op: string, jsonArgs: string): Promise<string> => {
+    const lock = nestedTxStorage.getStore();
+    if (
+      lock === undefined ||
+      op === "1.0/runUdf" ||
+      op.startsWith("1.0/actions/")
+    ) {
+      return await impl(op, jsonArgs);
+    }
+    await lock.acquire();
+    try {
+      return await impl(op, jsonArgs);
+    } finally {
+      lock.release();
+    }
+  };
+}
+
+function asyncSyscallDispatch() {
   return async (op: string, jsonArgs: string): Promise<string> => {
     const args = JSON.parse(jsonArgs);
     const db = getDb();
