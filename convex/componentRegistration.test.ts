@@ -122,6 +122,18 @@ test("registration returns usable references for default and renamed top-level i
   expect(await t.query(counter.public.count, { name: "beans" })).toBe(0);
 });
 
+test("registering a component while a function runs fails without blocking later calls", async () => {
+  const t = defineTestApp({ schema }).defineModules({}).createTest();
+  await expect(
+    t.run(async () => {
+      register(t);
+    }),
+  ).rejects.toThrow("while a Convex function is running");
+  const counter = register(t);
+  await t.mutation(counter.public.add, { name: "beans", count: 4 });
+  expect(await t.query(counter.public.count, { name: "beans" })).toBe(4);
+});
+
 test("accepts and composes existing registration signatures", async () => {
   const broad = (
     t: TestConvex<SchemaDefinition<GenericSchema, boolean>>,

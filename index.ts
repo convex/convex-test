@@ -3801,6 +3801,13 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
     schema: SchemaDefinition<GenericSchema, boolean>,
     glob: Record<string, () => Promise<any>>,
   ) {
+    // The open transaction has no write level for a new component, so its
+    // commit would fail and leave the transaction lock held.
+    if (convexGlobal.transactionManager.isInTransaction()) {
+      throw new Error(
+        `Cannot register component "${componentPath}" while a Convex function is running. Register it before calling any functions.`,
+      );
+    }
     const componentInfo = {
       db: new DatabaseFake(schema, componentPath),
       modules: moduleCache(glob),
