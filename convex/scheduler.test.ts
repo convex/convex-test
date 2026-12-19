@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { makeFunctionReference } from "convex/server";
 import { convexTest } from "../index";
 import { api, internal } from "./_generated/api";
 import schema from "./schema";
@@ -12,9 +13,15 @@ async function blockedScheduledFunction() {
   const loading = new Promise<void>((resolve) => {
     notifyLoading = resolve;
   });
+  // Scheduling loads the module to check the function exists; only the load
+  // that runs the scheduled function blocks.
+  let scheduled = false;
   const t = convexTest(schema, {
     ...modules,
     "./scheduler.ts": () => {
+      if (!scheduled) {
+        return modules["./scheduler.ts"]();
+      }
       notifyLoading();
       return new Promise<never>(() => {});
     },
@@ -25,6 +32,7 @@ async function blockedScheduledFunction() {
       author: "AI",
     });
   });
+  scheduled = true;
   return { t, loading };
 }
 
@@ -529,6 +537,23 @@ describe("with fake timers", () => {
     expect(messages.map((m: { body: string }) => m.body)).toEqual([
       "from-nested",
     ]);
+  });
+
+  test("scheduling a function that does not exist throws", async () => {
+    const t = convexTest(schema);
+    for (const name of ["scheduler:doesNotExist", "doesNotExist:add"]) {
+      await expect(
+        t.mutation(async (ctx) => {
+          await ctx.scheduler.runAfter(
+            0,
+            makeFunctionReference<"mutation">(name),
+            {},
+          );
+        }),
+      ).rejects.toThrow();
+    }
+    const jobs = await t.query(internal.scheduler.jobs);
+    expect(jobs).toEqual([]);
   });
 
   test("argument serialization", async () => {
