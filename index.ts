@@ -183,6 +183,10 @@ const nestedTxStorage = new AsyncLocalStorage<NestedLock>();
 const authStorage = new AsyncLocalStorage<AuthFake>();
 const convexGlobalStorage = new AsyncLocalStorage<ConvexGlobal>();
 
+// Shared by every test in the process, as a deployment never repeats an id:
+// module state keyed by id, such as a cache, never sees one id name two documents.
+let nextDocId = 10000;
+
 class DatabaseFake {
   private _componentPath: string;
   private _documents: Record<DocumentId, StoredDocument> = {};
@@ -192,7 +196,6 @@ class DatabaseFake {
   private _tableIds: Map<string, Set<DocumentId>> = new Map();
   private _storage: Record<DocumentId, Blob> = {};
   private _nextQueryId: QueryId = 1;
-  private _nextDocId: number = 10000;
   private _lastCreationTime: number = 0;
   private _queryResults: Record<QueryId, Iterator<GenericDocument>> = {};
   // Pending writes for each level of transaction nesting.
@@ -271,9 +274,8 @@ class DatabaseFake {
     table: TableName,
   ): GenericId<TableName> {
     const counterPadLen = TYPICAL_CONVEX_ID_LENGTH - table.length;
-    const counter = this._nextDocId.toString().padStart(counterPadLen, "0");
+    const counter = (nextDocId++).toString().padStart(counterPadLen, "0");
     const id = counter + table;
-    this._nextDocId += 1;
     return id as GenericId<TableName>;
   }
 
