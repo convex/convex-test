@@ -348,6 +348,16 @@ describe("with fake timers", () => {
     );
   });
 
+  test("action that cancels its own job and then throws stays canceled", async () => {
+    const t = convexTest(schema);
+    await t.mutation(async (ctx) => {
+      await ctx.scheduler.runAfter(0, api.scheduler.cancelSelfThenThrow, {});
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const jobs = await t.query(internal.scheduler.jobs);
+    expect(jobs).toMatchObject([{ state: { kind: "canceled" } }]);
+  });
+
   test("scheduled action that uses setTimeout internally", async () => {
     const t = convexTest(schema);
     await t.mutation(api.scheduler.mutationSchedulingActionWithTimeout, {
