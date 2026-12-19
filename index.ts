@@ -180,6 +180,8 @@ class NestedLock {
 }
 
 const nestedTxStorage = new AsyncLocalStorage<NestedLock>();
+// Set while a stale snapshot query runs.
+const staleStorage = new AsyncLocalStorage<true>();
 const authStorage = new AsyncLocalStorage<AuthFake>();
 const convexGlobalStorage = new AsyncLocalStorage<ConvexGlobal>();
 
@@ -243,8 +245,12 @@ class DatabaseFake {
     this.validateSchema();
   }
 
-  // Called by TransactionManager.begin.
+  // A stale snapshot query writes nothing, so it opens no level: a level of its
+  // own would take in the writes its mutation makes while the query runs.
   startTransaction() {
+    if (staleStorage.getStore()) {
+      return;
+    }
     this._writes.push({});
     this._pendingFiles.push(new Map());
   }
@@ -255,8 +261,9 @@ class DatabaseFake {
   ) {
     this._validateId(tableName, id);
 
-    for (let i = this._writes.length - 1; i >= 0; i--) {
-      const write = this._writes[i][id];
+    const writes = this._visibleWrites();
+    for (let i = writes.length - 1; i >= 0; i--) {
+      const write = writes[i][id];
       if (write !== undefined) {
         return write;
       }
@@ -297,13 +304,19 @@ class DatabaseFake {
   }
 
   private _pendingFile(storageId: GenericId<"_storage">) {
-    for (let i = this._pendingFiles.length - 1; i >= 0; i--) {
-      const file = this._pendingFiles[i].get(storageId);
+    const pendingFiles = staleStorage.getStore() ? [] : this._pendingFiles;
+    for (let i = pendingFiles.length - 1; i >= 0; i--) {
+      const file = pendingFiles[i].get(storageId);
       if (file !== undefined) {
         return file;
       }
     }
     return undefined;
+  }
+
+  // A stale snapshot query reads only committed state.
+  private _visibleWrites() {
+    return staleStorage.getStore() ? [] : this._writes;
   }
 
   private _addWrite(id: DocumentId, newValue: StoredDocument | null) {
@@ -470,6 +483,9 @@ class DatabaseFake {
   }
 
   commit(commitTs: bigint | null = null) {
+    if (staleStorage.getStore()) {
+      return;
+    }
     const lastWrites = this._writes.pop();
     if (!lastWrites) {
       throw new Error("Transaction already committed or rolled back");
@@ -511,22 +527,14 @@ class DatabaseFake {
   }
 
   rollbackWrites() {
+    if (staleStorage.getStore()) {
+      return;
+    }
     if (this._writes.length === 0) {
       throw new Error("Transaction already committed or rolled back");
     }
     this._writes.pop();
     this._pendingFiles.pop();
-  }
-
-  // Temporarily hide all pending writes so reads only see committed state.
-  stashWrites(): Array<Record<DocumentId, StoredDocument | null>> {
-    const stashed = this._writes;
-    this._writes = [];
-    return stashed;
-  }
-
-  restoreWrites(stashed: Array<Record<DocumentId, StoredDocument | null>>) {
-    this._writes = stashed;
   }
 
   _validate(tableName: string, doc: GenericDocument) {
@@ -763,8 +771,9 @@ class DatabaseFake {
   ) {
     const isInTable = (id: string) => tableNameFromId(id) === tableName;
     const ids = new Set<string>(this._tableIds.get(tableName));
-    for (let i = 0; i < this._writes.length; i++) {
-      for (const id of Object.keys(this._writes[i]).filter(isInTable)) {
+    const writes = this._visibleWrites();
+    for (let i = 0; i < writes.length; i++) {
+      for (const id of Object.keys(writes[i]).filter(isInTable)) {
         ids.add(id);
       }
     }
@@ -3649,27 +3658,6 @@ class TransactionManager {
       this._markTransactionDone = null;
     }
   }
-
-  stashWrites(): Map<string, Array<Record<DocumentId, StoredDocument | null>>> {
-    const convex = getConvexGlobal();
-    const stashed = new Map<
-      string,
-      Array<Record<DocumentId, StoredDocument | null>>
-    >();
-    for (const [path, component] of Object.entries(convex.components)) {
-      stashed.set(path, component.db.stashWrites());
-    }
-    return stashed;
-  }
-
-  restoreWrites(
-    stashed: Map<string, Array<Record<DocumentId, StoredDocument | null>>>,
-  ) {
-    const convex = getConvexGlobal();
-    for (const [path, writes] of stashed) {
-      convex.components[path].db.restoreWrites(writes);
-    }
-  }
 }
 
 /**
@@ -4130,9 +4118,6 @@ function withAuth(
       if (parentLock) {
         await parentLock.acquire();
       }
-      // Stash pending writes so the query only sees committed state.
-      const transactionManager = getTransactionManager();
-      const stashed = transactionManager.stashWrites();
       try {
         const resolved = await resolveFunction(functionPath, "query");
         validateFunctionArgs(
@@ -4143,15 +4128,19 @@ function withAuth(
           /* allowPendingValues */ true,
         );
 
-        const result = await runQueryWithHandler(
-          resolved.handler,
-          args,
-          resolved.functionPath,
-          // isNested=true to avoid re-acquiring the top-level lock
-          // (we're inside a mutation that already holds it).
-          /* isNested */ true,
-          transactionLimits,
-          resolved.isInternal,
+        // Reads inside the query skip pending writes; the mutation's own reads
+        // and writes while the query runs are unaffected.
+        const result = await staleStorage.run(true, () =>
+          runQueryWithHandler(
+            resolved.handler,
+            args,
+            resolved.functionPath,
+            // isNested=true to avoid re-acquiring the top-level lock
+            // (we're inside a mutation that already holds it).
+            /* isNested */ true,
+            transactionLimits,
+            resolved.isInternal,
+          ),
         );
         validateReturnValue(
           resolved.returns,
@@ -4161,7 +4150,6 @@ function withAuth(
         );
         return result;
       } finally {
-        transactionManager.restoreWrites(stashed);
         if (parentLock) {
           parentLock.release();
         }
