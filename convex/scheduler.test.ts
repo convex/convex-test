@@ -333,7 +333,10 @@ describe("with fake timers", () => {
     // function state is "failed" while it should be "inProgress".
     const jobs = await t.query(internal.scheduler.jobs);
     expect(jobs).toMatchObject([
-      { state: { kind: "failed" }, args: [{ body: "FAIL THIS" }] },
+      {
+        state: { kind: "failed", error: "failed as intended" },
+        args: [{ body: "FAIL THIS" }],
+      },
     ]);
   });
 
