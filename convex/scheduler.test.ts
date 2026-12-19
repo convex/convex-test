@@ -321,6 +321,53 @@ describe("with fake timers", () => {
     expect(result).toMatchObject([]);
   });
 
+  test("succeeded and canceled jobs record their completion time", async () => {
+    const t = convexTest(schema);
+    const succeeded = await t.mutation(api.scheduler.mutationSchedulingAction, {
+      body: "through scheduler",
+      delayMs: 0,
+    });
+    const canceled = await t.mutation(api.scheduler.mutationSchedulingAction, {
+      body: "canceled",
+      delayMs: 10000,
+    });
+    await t.mutation(api.scheduler.cancel, { id: canceled });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+    const jobs = await t.query(internal.scheduler.jobs);
+    expect(jobs).toMatchObject([
+      { _id: succeeded, state: { kind: "success" } },
+      { _id: canceled, state: { kind: "canceled" } },
+    ]);
+    for (const job of jobs) {
+      expect(job.completedTime).toEqual(expect.any(Number));
+    }
+  });
+
+  test("canceling a finished job leaves its state unchanged", async () => {
+    const t = convexTest(schema);
+    const succeeded = await t.mutation(api.scheduler.mutationSchedulingAction, {
+      body: "through scheduler",
+      delayMs: 0,
+    });
+    const failed = await t.mutation(api.scheduler.mutationSchedulingAction, {
+      body: "FAIL THIS",
+      delayMs: 0,
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const before = await t.query(internal.scheduler.jobs);
+
+    await t.mutation(api.scheduler.cancel, { id: succeeded });
+    await t.action(api.scheduler.cancelAction, { id: failed });
+
+    const after = await t.query(internal.scheduler.jobs);
+    expect(after).toEqual(before);
+    expect(after).toMatchObject([
+      { state: { kind: "success" } },
+      { state: { kind: "failed" } },
+    ]);
+  });
+
   test("failed scheduled function", async () => {
     const t = convexTest(schema);
     await t.mutation(api.scheduler.mutationSchedulingAction, {
