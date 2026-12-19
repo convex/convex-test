@@ -1954,42 +1954,24 @@ async function runScheduledFunction({
   };
   await requestMetadataStorage.run(requestMetadata, () =>
     authStorage.run(new AuthFake(), async () => {
-      const canceled = await withAuth().runInComponent(
-        componentPath,
-        async () => {
-          const job = db.get("_scheduled_functions", jobId) as
-            ScheduledFunction | undefined;
-          if (!job) return true;
-          if (job.state.kind === "canceled") {
-            return true;
-          }
-          if (job.state.kind !== "pending") {
-            throw new Error(
-              `\`convexTest\` invariant error: Unexpected scheduled function state when starting it: ${job.state.kind}`,
-            );
-          }
-          db.patch("_scheduled_functions", jobId, {
-            state: { kind: "inProgress" },
-          });
+      const start = () => {
+        const job = db.get("_scheduled_functions", jobId) as
+          ScheduledFunction | undefined;
+        if (!job) return false;
+        if (job.state.kind === "canceled") {
           return false;
-        },
-      );
-      if (canceled) {
-        return;
-      }
-      try {
-        await withAuth().fun(functionPath, args);
-      } catch (error) {
-        console.error(`Error when running scheduled function ${name}`, error);
-        await withAuth().runInComponent(componentPath, async () => {
-          db.patch("_scheduled_functions", jobId, {
-            state: { kind: "failed" },
-            completedTime: Date.now(),
-          });
+        }
+        if (job.state.kind !== "pending") {
+          throw new Error(
+            `\`convexTest\` invariant error: Unexpected scheduled function state when starting it: ${job.state.kind}`,
+          );
+        }
+        db.patch("_scheduled_functions", jobId, {
+          state: { kind: "inProgress" },
         });
-        return;
-      }
-      await withAuth().runInComponent(componentPath, async () => {
+        return true;
+      };
+      const succeed = () => {
         const job = db.get("_scheduled_functions", jobId) as ScheduledFunction;
         if (job.state.kind === "canceled") {
           return;
@@ -2002,7 +1984,42 @@ async function runScheduledFunction({
         db.patch("_scheduled_functions", jobId, {
           state: { kind: "success" },
         });
-      });
+      };
+      // Like the backend, a mutation's job stays pending to other
+      // transactions until the mutation commits, so a cancel that commits
+      // first keeps it from running.
+      const isMutation = await resolveFunction(functionPath, "any").then(
+        ({ func }) => func.isMutation === true,
+        () => false,
+      );
+      if (
+        !isMutation &&
+        !(await withAuth().runInComponent(componentPath, async () => start()))
+      ) {
+        return;
+      }
+      try {
+        if (isMutation) {
+          await withAuth().scheduledMutation(
+            functionPath,
+            args,
+            start,
+            succeed,
+          );
+          return;
+        }
+        await withAuth().fun(functionPath, args);
+      } catch (error) {
+        console.error(`Error when running scheduled function ${name}`, error);
+        await withAuth().runInComponent(componentPath, async () => {
+          db.patch("_scheduled_functions", jobId, {
+            state: { kind: "failed" },
+            completedTime: Date.now(),
+          });
+        });
+        return;
+      }
+      await withAuth().runInComponent(componentPath, async () => succeed());
     }),
   );
 }
@@ -4374,6 +4391,48 @@ function withAuth(
       if (func.isAction) {
         return await byTypeWithPath.actionFromPath(functionPath, args);
       }
+    },
+
+    // Runs a scheduled mutation in one transaction with its job's state
+    // changes: `start` returns false to skip a job that is no longer pending,
+    // and `succeed` records success before the mutation commits.
+    scheduledMutation: async (
+      functionPath: FunctionPath,
+      args: any,
+      start: () => boolean,
+      succeed: () => void,
+    ) => {
+      const resolved = await resolveFunction(functionPath, "mutation");
+      validateFunctionArgs(
+        resolved.args,
+        args ?? {},
+        resolved.functionPath,
+        /* allowPendingValues */ false,
+      );
+      let started = false;
+      await runMutationWithHandler(
+        async (ctx, a) => {
+          started = start();
+          return started ? await resolved.handler(ctx, a) : null;
+        },
+        args,
+        {},
+        resolved.functionPath,
+        /* isNested */ false,
+        undefined,
+        resolved.isInternal,
+        (result) => {
+          if (started) {
+            validateReturnValue(
+              resolved.returns,
+              result,
+              "mutation",
+              resolved.functionPath,
+            );
+            succeed();
+          }
+        },
+      );
     },
 
     fetch: async (path: string, init?: RequestInit) => {
