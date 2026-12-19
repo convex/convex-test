@@ -14,6 +14,29 @@ export const listFiles = internalQuery({
   },
 });
 
+/// system tables only through db.system (1.0/get, 1.0/remove)
+
+export const getSystemDocThroughDb = internalQuery({
+  args: { id: v.id("_storage") },
+  handler: async (ctx, { id }) => {
+    return await ctx.db.get(id as any);
+  },
+});
+
+export const getUserDocThroughDbSystem = internalQuery({
+  args: { id: v.id("messages") },
+  handler: async (ctx, { id }) => {
+    return await ctx.db.system.get(id as any);
+  },
+});
+
+export const deleteSystemDocThroughDb = internalMutation({
+  args: { id: v.id("_storage") },
+  handler: async (ctx, { id }) => {
+    await ctx.db.delete(id as any);
+  },
+});
+
 /// action store blob (storage/storeBlob)
 
 export const actionStoreBlob = internalAction({

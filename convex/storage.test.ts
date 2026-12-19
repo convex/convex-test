@@ -126,6 +126,27 @@ test("mutation delete blob", async () => {
   expect(result).toBeNull();
 });
 
+test("system tables are only reachable through db.system", async () => {
+  const t = convexTest(schema);
+  const storageId = await t.run(async (ctx) => {
+    return await ctx.storage.store(new Blob(["hello"]));
+  });
+  const messageId = await t.run(async (ctx) => {
+    return await ctx.db.insert("messages", { body: "hello", author: "sarah" });
+  });
+  await expect(
+    t.query(internal.storage.getSystemDocThroughDb, { id: storageId }),
+  ).rejects.toThrow("System tables can only be accessed with db.system.");
+  await expect(
+    t.query(internal.storage.getUserDocThroughDbSystem, { id: messageId }),
+  ).rejects.toThrow("User tables cannot be accessed with db.system.");
+  await expect(
+    t.mutation(internal.storage.deleteSystemDocThroughDb, { id: storageId }),
+  ).rejects.toThrow("System tables can only be accessed with db.system.");
+  const files = await t.query(internal.storage.listFiles);
+  expect(files).toMatchObject([{ _id: storageId }]);
+});
+
 test("query get URL", async () => {
   const t = convexTest(schema);
   const bytes = new Uint8Array([0b00001100, 0b00000000]).buffer;
