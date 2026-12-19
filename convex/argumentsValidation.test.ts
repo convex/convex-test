@@ -150,6 +150,11 @@ test("object and any args validators are allowed", async () => {
       a: "bad" as any,
     }),
   ).rejects.toThrowError(/Validator error/);
+  await expect(
+    t.query(api.argumentsValidation.queryWithNestedObjectArg, {
+      a: null as any,
+    }),
+  ).rejects.toThrowError(/Validator error/);
   expect(
     await t.query(api.argumentsValidation.queryWithAnyArgs, {
       anything: true,
