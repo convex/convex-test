@@ -1,6 +1,11 @@
 import { configDefaults, defineConfig } from "vitest/config";
 
 export default defineConfig({
+  // Downlevel explicit resource management (`await using`) so tests work on
+  // Node / edge-runtime V8 versions that don't execute it natively yet.
+  esbuild: {
+    target: "es2022",
+  },
   test: {
     environment: "edge-runtime",
     server: { deps: { inline: ["convex-test"] } },

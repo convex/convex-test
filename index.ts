@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+/// <reference lib="esnext.disposable" preserve="true" />
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { version } from "convex";
@@ -183,14 +184,42 @@ const nestedTxStorage = new AsyncLocalStorage<NestedLock>();
 const authStorage = new AsyncLocalStorage<AuthFake>();
 const convexGlobalStorage = new AsyncLocalStorage<ConvexGlobal>();
 
+type ParsedSchema = {
+  schemaValidation: boolean;
+  tables: Map<
+    string,
+    {
+      indexes: Index[];
+      vectorIndexes: VectorIndex[];
+      documentType: ValidatorJSON;
+    }
+  >;
+};
+
+type DatabaseSnapshot = {
+  componentPath: string;
+  schema: ParsedSchema | null;
+  tables: Map<string, Map<DocumentId, StoredDocument>>;
+  storage: Map<DocumentId, Blob>;
+  nextDocId: number;
+  lastCreationTime: number;
+};
+
+type ScheduledTimer = {
+  componentPath: string;
+  jobId: GenericId<"_scheduled_functions">;
+  cancel: () => void;
+};
+
 class DatabaseFake {
   private _componentPath: string;
-  private _documents: Record<DocumentId, StoredDocument> = {};
-  // Ids of committed documents, grouped by table name, so queries only
-  // visit documents in the table they read from. Kept in sync with
-  // `_documents` in `commit`.
-  private _tableIds: Map<string, Set<DocumentId>> = new Map();
-  private _storage: Record<DocumentId, Blob> = {};
+  // Committed documents grouped by table name. Committed StoredDocument objects
+  // are treated as immutable, so snapshots and forks share inner table maps
+  // copy-on-write and detach a table map only when that table is modified.
+  private _tables: Map<string, Map<DocumentId, StoredDocument>> = new Map();
+  private _sharedTables: Set<string> = new Set();
+  private _storage: Map<DocumentId, Blob> = new Map();
+  private _storageShared = false;
   private _nextQueryId: QueryId = 1;
   private _nextDocId: number = 10000;
   private _lastCreationTime: number = 0;
@@ -209,23 +238,34 @@ class DatabaseFake {
   // rolled-back mutation's files are discarded along with their `_storage`
   // documents.
   private _pendingFiles: Array<Map<DocumentId, Blob>> = [];
+  // Timers scheduled at each level of `_writes`, so rolled-back mutations
+  // cancel their pending timers immediately.
+  private _pendingScheduledTimers: Array<ScheduledTimer[]> = [];
+  // Job IDs canceled at each level of `_writes`, so committed cancellations
+  // also clear their pending timers.
+  private _pendingCanceledJobs: Array<
+    Array<GenericId<"_scheduled_functions">>
+  > = [];
 
-  private _schema: {
-    schemaValidation: boolean;
-    tables: Map<
-      string,
-      {
-        indexes: Index[];
-        vectorIndexes: VectorIndex[];
-        documentType: ValidatorJSON;
-      }
-    >;
-  } | null;
+  private _schema: ParsedSchema | null;
 
   constructor(
     schema: SchemaDefinition<GenericSchema, boolean> | null,
     componentPath: string,
+    snapshot?: DatabaseSnapshot,
   ) {
+    if (snapshot !== undefined) {
+      this._componentPath = snapshot.componentPath;
+      this._schema = snapshot.schema;
+      this._tables = new Map(snapshot.tables);
+      this._sharedTables = new Set(snapshot.tables.keys());
+      this._storage = snapshot.storage;
+      this._storageShared = true;
+      this._nextDocId = snapshot.nextDocId;
+      this._lastCreationTime = snapshot.lastCreationTime;
+      return;
+    }
+
     this._schema =
       schema === null
         ? null
@@ -243,10 +283,75 @@ class DatabaseFake {
     this.validateSchema();
   }
 
+  static fromSnapshot(snapshot: DatabaseSnapshot): DatabaseFake {
+    return new DatabaseFake(null, snapshot.componentPath, snapshot);
+  }
+
+  snapshot(): DatabaseSnapshot {
+    for (const tableName of this._tables.keys()) {
+      this._sharedTables.add(tableName);
+    }
+    this._storageShared = true;
+    return {
+      componentPath: this._componentPath,
+      schema: this._schema,
+      tables: new Map(this._tables),
+      storage: this._storage,
+      nextDocId: this._nextDocId,
+      lastCreationTime: this._lastCreationTime,
+    };
+  }
+
+  hasPendingScheduledFunctions(): boolean {
+    const jobs = this._tables.get("_scheduled_functions");
+    if (jobs === undefined) {
+      return false;
+    }
+    for (const job of jobs.values()) {
+      const state = (job as ScheduledFunction).state;
+      if (state.kind === "pending" || state.kind === "inProgress") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  dispose() {
+    // Rebind instead of mutating in place so snapshots and forks sharing
+    // copy-on-write maps remain intact.
+    this._tables = new Map();
+    this._sharedTables = new Set();
+    this._storage = new Map();
+    this._storageShared = false;
+    this._queryResults = {};
+    this._writes = [];
+    this._pendingFiles = [];
+    this._pendingScheduledTimers = [];
+    this._pendingCanceledJobs = [];
+  }
+
   // Called by TransactionManager.begin.
   startTransaction() {
     this._writes.push({});
     this._pendingFiles.push(new Map());
+    this._pendingScheduledTimers.push([]);
+    this._pendingCanceledJobs.push([]);
+  }
+
+  trackScheduledTimer(timer: ScheduledTimer) {
+    if (this._pendingScheduledTimers.length > 0) {
+      this._pendingScheduledTimers[
+        this._pendingScheduledTimers.length - 1
+      ].push(timer);
+    }
+  }
+
+  trackCanceledJob(jobId: GenericId<"_scheduled_functions">) {
+    if (this._pendingCanceledJobs.length > 0) {
+      this._pendingCanceledJobs[this._pendingCanceledJobs.length - 1].push(
+        jobId,
+      );
+    }
   }
 
   get<Table extends TableName>(
@@ -262,7 +367,11 @@ class DatabaseFake {
       }
     }
 
-    return this._documents[id] ?? null;
+    const resolvedTable = tableName ?? tableNameFromId(id);
+    if (resolvedTable === null) {
+      return null;
+    }
+    return this._tables.get(resolvedTable)?.get(id) ?? null;
   }
 
   // Note that this is not the format the real backend
@@ -288,7 +397,7 @@ class DatabaseFake {
     if (this.get("_storage", storageId) === null) {
       return null;
     }
-    return this._pendingFile(storageId) ?? this._storage[storageId];
+    return this._pendingFile(storageId) ?? this._storage.get(storageId) ?? null;
   }
 
   // Whether the file was stored by the current transaction.
@@ -469,7 +578,63 @@ class DatabaseFake {
     }
   }
 
-  commit(commitTs: bigint | null = null) {
+  private _getMutableTable(tableName: string): Map<DocumentId, StoredDocument> {
+    let table = this._tables.get(tableName);
+    if (table === undefined) {
+      table = new Map();
+      this._tables.set(tableName, table);
+      return table;
+    }
+    if (this._sharedTables.has(tableName)) {
+      table = new Map(table);
+      this._tables.set(tableName, table);
+      this._sharedTables.delete(tableName);
+    }
+    return table;
+  }
+
+  private _setCommittedDoc(
+    tableName: string,
+    id: DocumentId,
+    doc: StoredDocument,
+  ) {
+    this._getMutableTable(tableName).set(id, doc);
+  }
+
+  private _deleteCommittedDoc(tableName: string, id: DocumentId) {
+    const table = this._tables.get(tableName);
+    if (table === undefined || !table.has(id)) {
+      return;
+    }
+    this._getMutableTable(tableName).delete(id);
+  }
+
+  private _setCommittedFile(id: DocumentId, file: Blob) {
+    if (this._storageShared) {
+      this._storage = new Map(this._storage);
+      this._storageShared = false;
+    }
+    this._storage.set(id, file);
+  }
+
+  private _deleteCommittedFile(id: DocumentId) {
+    if (!this._storage.has(id)) {
+      return;
+    }
+    if (this._storageShared) {
+      this._storage = new Map(this._storage);
+      this._storageShared = false;
+    }
+    this._storage.delete(id);
+  }
+
+  commit(
+    commitTs: bigint | null = null,
+    onCancelJob?: (
+      componentPath: string,
+      jobId: GenericId<"_scheduled_functions">,
+    ) => void,
+  ) {
     const lastWrites = this._writes.pop();
     if (!lastWrites) {
       throw new Error("Transaction already committed or rolled back");
@@ -479,18 +644,14 @@ class DatabaseFake {
       if (this._writes.length === 0) {
         const tableName = tableNameFromId(_id)!;
         if (write === null) {
-          delete this._documents[_id];
-          delete this._storage[_id];
-          this._tableIds.get(tableName)?.delete(_id);
+          this._deleteCommittedDoc(tableName, _id);
+          this._deleteCommittedFile(_id);
         } else {
-          this._documents[_id] =
-            commitTs === null ? write : resolveCommittedValues(write, commitTs);
-          let tableIds = this._tableIds.get(tableName);
-          if (tableIds === undefined) {
-            tableIds = new Set();
-            this._tableIds.set(tableName, tableIds);
-          }
-          tableIds.add(_id);
+          this._setCommittedDoc(
+            tableName,
+            _id,
+            commitTs === null ? write : resolveCommittedValues(write, commitTs),
+          );
         }
       } else {
         this._addWrite(_id, write);
@@ -503,10 +664,26 @@ class DatabaseFake {
         continue;
       }
       if (this._pendingFiles.length === 0) {
-        this._storage[id] = file;
+        this._setCommittedFile(id, file);
       } else {
         this.storeFile(id as GenericId<"_storage">, file);
       }
+    }
+    const lastTimers = this._pendingScheduledTimers.pop()!;
+    const lastCanceled = this._pendingCanceledJobs.pop()!;
+    if (this._writes.length === 0) {
+      if (onCancelJob) {
+        for (const jobId of lastCanceled) {
+          onCancelJob(this._componentPath, jobId);
+        }
+      }
+    } else {
+      this._pendingScheduledTimers[
+        this._pendingScheduledTimers.length - 1
+      ].push(...lastTimers);
+      this._pendingCanceledJobs[this._pendingCanceledJobs.length - 1].push(
+        ...lastCanceled,
+      );
     }
   }
 
@@ -516,6 +693,11 @@ class DatabaseFake {
     }
     this._writes.pop();
     this._pendingFiles.pop();
+    const rolledBackTimers = this._pendingScheduledTimers.pop()!;
+    this._pendingCanceledJobs.pop();
+    for (const timer of rolledBackTimers) {
+      timer.cancel();
+    }
   }
 
   // Temporarily hide all pending writes so reads only see committed state.
@@ -761,8 +943,28 @@ class DatabaseFake {
     tableName: string,
     callback: (doc: GenericDocument) => void,
   ) {
+    const tableDocs = this._tables.get(tableName);
+    let hasWrites = false;
+    for (let i = 0; i < this._writes.length; i++) {
+      for (const _ in this._writes[i]) {
+        hasWrites = true;
+        break;
+      }
+      if (hasWrites) {
+        break;
+      }
+    }
+    if (!hasWrites) {
+      if (tableDocs !== undefined) {
+        for (const doc of tableDocs.values()) {
+          callback(doc);
+        }
+      }
+      return;
+    }
+
     const isInTable = (id: string) => tableNameFromId(id) === tableName;
-    const ids = new Set<string>(this._tableIds.get(tableName));
+    const ids = new Set<string>(tableDocs?.keys());
     for (let i = 0; i < this._writes.length; i++) {
       for (const id of Object.keys(this._writes[i]).filter(isInTable)) {
         ids.add(id);
@@ -1615,6 +1817,7 @@ function validateValidator(validator: ValidatorJSON, value: any) {
 
 function syscallImpl() {
   return (op: string, jsonArgs: string) => {
+    assertNotDisposed(getConvexGlobal());
     const args = JSON.parse(jsonArgs);
     const db = getDb();
     switch (op) {
@@ -1928,6 +2131,7 @@ async function deploymentJwks(): Promise<DeploymentJwks> {
 // without auth context, even if they were scheduled from an authenticated
 // function.
 async function runScheduledFunction({
+  convexGlobal,
   db,
   jobId,
   componentPath,
@@ -1935,6 +2139,7 @@ async function runScheduledFunction({
   args,
   name,
 }: {
+  convexGlobal: ConvexGlobal;
   db: DatabaseFake;
   jobId: GenericId<"_scheduled_functions">;
   componentPath: string;
@@ -1942,6 +2147,9 @@ async function runScheduledFunction({
   args: Value;
   name: string;
 }) {
+  if (convexGlobal.disposed) {
+    return;
+  }
   // A scheduled function is its own request: it doesn't inherit the request
   // metadata of whoever scheduled it, and it identifies itself through its
   // job ID.
@@ -1954,9 +2162,15 @@ async function runScheduledFunction({
   };
   await requestMetadataStorage.run(requestMetadata, () =>
     authStorage.run(new AuthFake(), async () => {
-      const canceled = await withAuth().runInComponent(
-        componentPath,
-        async () => {
+      if (convexGlobal.disposed) {
+        return;
+      }
+      let canceled: boolean;
+      try {
+        canceled = await withAuth().runInComponent(componentPath, async () => {
+          if (convexGlobal.disposed) {
+            return true;
+          }
           const job = db.get("_scheduled_functions", jobId) as
             ScheduledFunction | undefined;
           if (!job) return true;
@@ -1972,43 +2186,78 @@ async function runScheduledFunction({
             state: { kind: "inProgress" },
           });
           return false;
-        },
-      );
-      if (canceled) {
+        });
+      } catch (error) {
+        if (convexGlobal.disposed) {
+          return;
+        }
+        throw error;
+      }
+      if (canceled || convexGlobal.disposed) {
         return;
       }
       try {
         await withAuth().fun(functionPath, args);
       } catch (error) {
-        console.error(`Error when running scheduled function ${name}`, error);
-        await withAuth().runInComponent(componentPath, async () => {
-          db.patch("_scheduled_functions", jobId, {
-            state: { kind: "failed" },
-            completedTime: Date.now(),
-          });
-        });
-        return;
-      }
-      await withAuth().runInComponent(componentPath, async () => {
-        const job = db.get("_scheduled_functions", jobId) as ScheduledFunction;
-        if (job.state.kind === "canceled") {
+        if (convexGlobal.disposed) {
           return;
         }
-        if (job.state.kind !== "inProgress") {
-          throw new Error(
-            `\`convexTest\` invariant error: Unexpected scheduled function state after it finished running: ${job.state.kind}`,
-          );
+        console.error(`Error when running scheduled function ${name}`, error);
+        try {
+          await withAuth().runInComponent(componentPath, async () => {
+            if (convexGlobal.disposed) {
+              return;
+            }
+            db.patch("_scheduled_functions", jobId, {
+              state: { kind: "failed" },
+              completedTime: Date.now(),
+            });
+          });
+        } catch (patchError) {
+          if (convexGlobal.disposed) {
+            return;
+          }
+          throw patchError;
         }
-        db.patch("_scheduled_functions", jobId, {
-          state: { kind: "success" },
+        return;
+      }
+      if (convexGlobal.disposed) {
+        return;
+      }
+      try {
+        await withAuth().runInComponent(componentPath, async () => {
+          if (convexGlobal.disposed) {
+            return;
+          }
+          const job = db.get(
+            "_scheduled_functions",
+            jobId,
+          ) as ScheduledFunction | null;
+          if (!job || job.state.kind === "canceled") {
+            return;
+          }
+          if (job.state.kind !== "inProgress") {
+            throw new Error(
+              `\`convexTest\` invariant error: Unexpected scheduled function state after it finished running: ${job.state.kind}`,
+            );
+          }
+          db.patch("_scheduled_functions", jobId, {
+            state: { kind: "success" },
+          });
         });
-      });
+      } catch (patchError) {
+        if (convexGlobal.disposed) {
+          return;
+        }
+        throw patchError;
+      }
     }),
   );
 }
 
 function asyncSyscallImpl() {
   return async (op: string, jsonArgs: string): Promise<string> => {
+    assertNotDisposed(getConvexGlobal());
     const args = JSON.parse(jsonArgs);
     const db = getDb();
     const tracker = getTransactionManager().getMetricsTracker();
@@ -2287,14 +2536,21 @@ function asyncSyscallImpl() {
         // Queue the setTimeout outside any nested-mutation ALS context so
         // the scheduled function starts as a fresh top-level execution
         // rather than inheriting a stale parent lock.
-        nestedTxStorage.exit(() => {
-          scheduler.timerScheduled();
-          frameworkSetLongTimeout(
+        const timer = nestedTxStorage.exit(() =>
+          scheduler.scheduleTimer(
+            componentPath,
+            jobId,
+            // Like the backend's scheduler, measure the due time against the
+            // wall clock, not the scheduling transaction's pinned time.
+            Math.max(0, tsInSecs * 1000 - frameworkNow()),
             () => {
-              scheduler.timerFired();
+              if (capturedGlobal.disposed) {
+                return;
+              }
               const promise = convexGlobalStorage
                 .run(capturedGlobal, () =>
                   runScheduledFunction({
+                    convexGlobal: capturedGlobal,
                     db,
                     jobId,
                     componentPath,
@@ -2308,11 +2564,9 @@ function asyncSyscallImpl() {
                 });
               scheduler.add(promise);
             },
-            // Like the backend's scheduler, measure the due time against the
-            // wall clock, not the scheduling transaction's pinned time.
-            Math.max(0, tsInSecs * 1000 - frameworkNow()),
-          );
-        });
+          ),
+        );
+        db.trackScheduledTimer(timer);
         return JSON.stringify(convexToJson(jobId));
       }
       case "1.0/actions/cancel_job": {
@@ -2326,6 +2580,7 @@ function asyncSyscallImpl() {
           db.patch("_scheduled_functions", args.id, {
             state: { kind: "canceled" },
           });
+          db.trackCanceledJob(args.id);
         });
         return JSON.stringify({});
       }
@@ -2359,6 +2614,7 @@ function asyncSyscallImpl() {
           return JSON.stringify(null);
         }
         db.patch("_scheduled_functions", id, { state: { kind: "canceled" } });
+        db.trackCanceledJob(id);
         return JSON.stringify({});
       }
       case "1.0/storageDelete": {
@@ -2513,6 +2769,7 @@ function asyncSyscallImpl() {
 
 function jsSyscallImpl() {
   return async (op: string, args: Record<string, any>): Promise<any> => {
+    assertNotDisposed(getConvexGlobal());
     const db = getDb();
     switch (op) {
       case "storage/storeBlob": {
@@ -2988,8 +3245,27 @@ export type DeploymentJwk = {
 };
 
 /**
+ * An immutable point-in-time snapshot of a {@link TestConvex} instance's
+ * committed database state, file storage, and registered components.
+ *
+ * Call {@link fork} to create an independent {@link TestConvexRoot} instance
+ * initialized from this snapshot. Subsequent writes to the original instance
+ * or to any fork do not affect the snapshot or other forks.
+ */
+export type TestConvexSnapshot<DataModel extends GenericDataModel> = {
+  /**
+   * Create a new, isolated {@link TestConvexRoot} instance initialized with
+   * the snapshotted database state, stored files, registered components, and
+   * configuration.
+   *
+   * The returned instance starts unauthenticated with default request metadata.
+   */
+  fork(): TestConvexRoot<DataModel>;
+};
+
+/**
  * The accessor returned by {@link convexTest}. In addition to running
- * functions, it can register components.
+ * functions, it can register components, take snapshots, and be disposed.
  */
 export type TestConvexRoot<DataModel extends GenericDataModel> = {
   /**
@@ -3003,6 +3279,30 @@ export type TestConvexRoot<DataModel extends GenericDataModel> = {
     schema: SchemaDefinition<GenericSchema, boolean>,
     glob: Record<string, () => Promise<any>>,
   ) => ComponentApi;
+
+  /**
+   * Capture an immutable, copy-on-write snapshot of this instance's committed
+   * database state, stored files, and registered components.
+   *
+   * Throws if this instance has been disposed, if a transaction is currently
+   * in progress, or if any scheduled functions are pending or in progress.
+   */
+  snapshot(): TestConvexSnapshot<DataModel>;
+
+  /**
+   * Dispose this test instance, canceling all pending scheduled function
+   * timers (including component timers) and releasing in-memory state.
+   *
+   * Idempotent: calling `dispose()` multiple times is a no-op. Subsequent
+   * operations on this instance or accessors derived from it will throw.
+   */
+  dispose(): Promise<void>;
+
+  /**
+   * Async disposal hook for `await using t = convexTest(schema)` and
+   * `await using t = snapshot.fork()`. Calls {@link dispose}.
+   */
+  [Symbol.asyncDispose](): Promise<void>;
 } & TestConvexForDataModel<DataModel>;
 
 /**
@@ -3014,6 +3314,7 @@ export type TestConvexForDataModelAndIdentity<
 
 function getComponentInfo(componentPath: string): ComponentInfo {
   const convex = getConvexGlobal();
+  assertNotDisposed(convex);
   if (convex.components[componentPath] === undefined) {
     throw new Error(formatUnregisteredComponentError(componentPath));
   }
@@ -3181,7 +3482,34 @@ type ConvexGlobal = {
   jsSyscall: (op: string, args: any) => Promise<any>;
   // Generated on the first `ctx.auth.signJwt` call.
   deploymentJwtKey: Promise<DeploymentJwtKey> | null;
+  disposed: boolean;
 };
+
+type ComponentSnapshot = {
+  db: DatabaseSnapshot;
+  modules: ComponentInfo["modules"];
+};
+
+type ConvexTestSnapshotData = {
+  components: Record<string, ComponentSnapshot>;
+  limitsConfig: Partial<TransactionMetrics> | boolean;
+  lastCommitTs: bigint;
+  deploymentJwtKey: Promise<DeploymentJwtKey> | null;
+};
+
+function disposedError(): Error {
+  return new Error("convex-test instance has been disposed");
+}
+
+function assertNotDisposed(convex: ConvexGlobal): void {
+  if (convex.disposed) {
+    throw disposedError();
+  }
+}
+
+const asyncDisposeSymbol: typeof Symbol.asyncDispose =
+  Symbol.asyncDispose ??
+  (Symbol.for("Symbol.asyncDispose") as typeof Symbol.asyncDispose);
 
 type DeploymentJwtKey = {
   privateKey: CryptoKey;
@@ -3271,13 +3599,7 @@ function frameworkNow(): number {
 // the store also means the callback doesn't inherit the scheduling function's
 // overrides. Unlike `realSetTimeout`, this is fake-timer aware, so
 // scheduled functions fire when a test advances timers.
-function frameworkSetTimeout(
-  cb: (...args: unknown[]) => void,
-  ms?: number,
-): ReturnType<typeof setTimeout> {
-  return globalOverridesStorage.exit(() => globalThis.setTimeout(cb, ms));
-}
-
+//
 // setTimeout fires after 1 ms when given a delay above 2^31-1 ms (about 24.8
 // days), so wait in steps of at most that long. Count the remaining delay down
 // from the timers instead of re-reading the clock, so it always runs out (even
@@ -3285,15 +3607,61 @@ function frameworkSetTimeout(
 // short ones do.
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
-function frameworkSetLongTimeout(cb: () => void, ms: number): void {
-  if (ms <= MAX_TIMER_DELAY_MS) {
-    frameworkSetTimeout(cb, ms);
-    return;
-  }
-  frameworkSetTimeout(
-    () => frameworkSetLongTimeout(cb, ms - MAX_TIMER_DELAY_MS),
-    MAX_TIMER_DELAY_MS,
-  );
+function frameworkSetCancellableLongTimeout(
+  cb: () => void,
+  ms: number,
+): () => void {
+  let cancelled = false;
+  let currentHandle: ReturnType<typeof setTimeout> | undefined;
+  let currentClearTimeout: typeof clearTimeout | undefined;
+
+  const scheduleStep = (remainingMs: number) => {
+    if (cancelled) {
+      return;
+    }
+    const stepMs = Math.min(remainingMs, MAX_TIMER_DELAY_MS);
+    const isFinalStep = remainingMs <= MAX_TIMER_DELAY_MS;
+    const { handle, clear } = globalOverridesStorage.exit(() => {
+      const clearFn = globalThis.clearTimeout;
+      const timerHandle = globalThis.setTimeout(() => {
+        currentHandle = undefined;
+        currentClearTimeout = undefined;
+        if (cancelled) {
+          return;
+        }
+        if (isFinalStep) {
+          cb();
+        } else {
+          scheduleStep(remainingMs - MAX_TIMER_DELAY_MS);
+        }
+      }, stepMs);
+      return { handle: timerHandle, clear: clearFn };
+    });
+    currentHandle = handle;
+    currentClearTimeout = clear;
+  };
+
+  scheduleStep(ms);
+
+  return () => {
+    if (cancelled) {
+      return;
+    }
+    cancelled = true;
+    const handle = currentHandle;
+    const clear = currentClearTimeout;
+    currentHandle = undefined;
+    currentClearTimeout = undefined;
+    if (handle !== undefined && clear !== undefined) {
+      globalOverridesStorage.exit(() => {
+        try {
+          clear(handle);
+        } catch {
+          // Ignore errors if a fake timer clock was already uninstalled.
+        }
+      });
+    }
+  };
 }
 
 // Globals that the real Convex runtime does not provide inside queries and
@@ -3454,26 +3822,69 @@ function ensureGlobalProxy() {
 
 // Per-test scheduler state: tracks executions of scheduled functions that
 // have been fired (their setTimeout callback has run) but haven't yet
-// settled.
+// settled, plus pending timers so they can be canceled deterministically on
+// rollback, cancel, or `dispose()`.
 class Scheduler {
   private _inFlight: Set<Promise<void>> = new Set();
-  // Number of setTimeouts registered for scheduled functions that haven't
-  // fired yet. Timers registered while real timers were active cannot be
+  // Active pending timers for scheduled functions that haven't fired or been
+  // canceled yet. Timers registered while real timers were active cannot be
   // fired by advancing fake timers — they need real event loop turns —
   // so `finishAllScheduledFunctions` uses this to know whether to keep
   // yielding instead of returning early.
-  private _pendingTimerCount = 0;
+  private _pendingTimers: Set<ScheduledTimer> = new Set();
+  private _disposed = false;
+  private _disposedPromise: Promise<void>;
+  private _resolveDisposed!: () => void;
 
-  timerScheduled() {
-    this._pendingTimerCount += 1;
+  constructor() {
+    this._disposedPromise = new Promise<void>((resolve) => {
+      this._resolveDisposed = resolve;
+    });
   }
 
-  timerFired() {
-    this._pendingTimerCount -= 1;
+  scheduleTimer(
+    componentPath: string,
+    jobId: GenericId<"_scheduled_functions">,
+    ms: number,
+    onFire: () => void,
+  ): ScheduledTimer {
+    const timer: ScheduledTimer = {
+      componentPath,
+      jobId,
+      cancel: () => {},
+    };
+    if (this._disposed) {
+      return timer;
+    }
+    const cancelTimeout = frameworkSetCancellableLongTimeout(() => {
+      this._pendingTimers.delete(timer);
+      if (this._disposed) {
+        return;
+      }
+      onFire();
+    }, ms);
+    timer.cancel = () => {
+      this._pendingTimers.delete(timer);
+      cancelTimeout();
+    };
+    this._pendingTimers.add(timer);
+    return timer;
+  }
+
+  cancelTimerForJob(
+    componentPath: string,
+    jobId: GenericId<"_scheduled_functions">,
+  ) {
+    for (const timer of this._pendingTimers) {
+      if (timer.componentPath === componentPath && timer.jobId === jobId) {
+        timer.cancel();
+        break;
+      }
+    }
   }
 
   anyPendingTimers(): boolean {
-    return this._pendingTimerCount > 0;
+    return this._pendingTimers.size > 0;
   }
 
   add(promise: Promise<void>) {
@@ -3489,9 +3900,21 @@ class Scheduler {
   }
 
   async finishInProgressScheduledFunctions(): Promise<void> {
-    while (this._inFlight.size > 0) {
-      await Promise.all(this._inFlight);
+    while (this._inFlight.size > 0 && !this._disposed) {
+      await Promise.race([Promise.all(this._inFlight), this._disposedPromise]);
     }
+  }
+
+  dispose() {
+    if (this._disposed) {
+      return;
+    }
+    this._disposed = true;
+    for (const timer of [...this._pendingTimers]) {
+      timer.cancel();
+    }
+    this._pendingTimers.clear();
+    this._resolveDisposed();
   }
 }
 
@@ -3519,14 +3942,28 @@ class TransactionManager {
   // read limits.
   private _filesRead: Set<string> | null = null;
 
-  constructor(limitsConfig: Partial<TransactionMetrics> | boolean = false) {
+  constructor(
+    limitsConfig: Partial<TransactionMetrics> | boolean = false,
+    lastCommitTs: bigint = 0n,
+  ) {
     this._limitsConfig = limitsConfig;
+    this._lastCommitTs = lastCommitTs;
+  }
+
+  get limitsConfig(): Partial<TransactionMetrics> | boolean {
+    return this._limitsConfig;
+  }
+
+  get lastCommitTs(): bigint {
+    return this._lastCommitTs;
   }
 
   async begin(
     isNested: boolean,
     transactionLimits?: Partial<TransactionMetrics>,
   ) {
+    const convex = getConvexGlobal();
+    assertNotDisposed(convex);
     // Take a lock only for the top-level of each transaction.
     // Nested transactions are not isolated so if you `Promise.all` on multiple
     // `ctx.runMutation` or `ctx.runQuery` calls, they won't be serialized.
@@ -3538,6 +3975,7 @@ class TransactionManager {
       while (this._waitOnCurrentFunction !== null) {
         await this._waitOnCurrentFunction;
       }
+      assertNotDisposed(convex);
       // Round up in bigint arithmetic so a one-nanosecond commit clock tick
       // cannot disappear when converted to milliseconds.
       this._udfTime = Math.max(
@@ -3550,7 +3988,6 @@ class TransactionManager {
       this._metricsTracker = new TransactionMetricsTracker(this._limitsConfig);
       this._filesRead = new Set();
     }
-    const convex = getConvexGlobal();
     for (const component of Object.values(convex.components)) {
       component.db.startTransaction();
     }
@@ -3609,6 +4046,8 @@ class TransactionManager {
   // Returns the transaction's commit timestamp, or null for a nested commit,
   // whose writes stay pending until the outermost transaction commits.
   commit(isNested: boolean): bigint | null {
+    const convex = getConvexGlobal();
+    assertNotDisposed(convex);
     let commitTs: bigint | null = null;
     if (!isNested) {
       const nowNanos = BigInt(frameworkNow()) * 1_000_000n;
@@ -3618,9 +4057,14 @@ class TransactionManager {
         nowNanos > this._lastCommitTs ? nowNanos : this._lastCommitTs + 1n;
       this._lastCommitTs = commitTs;
     }
-    const convex = getConvexGlobal();
+    const onCancelJob = (
+      componentPath: string,
+      jobId: GenericId<"_scheduled_functions">,
+    ) => {
+      convex.scheduler.cancelTimerForJob(componentPath, jobId);
+    };
     for (const component of Object.values(convex.components)) {
-      component.db.commit(commitTs);
+      component.db.commit(commitTs, onCancelJob);
     }
     this._metricsTracker?.commit();
     this._endTransaction(isNested);
@@ -3667,7 +4111,7 @@ class TransactionManager {
   ) {
     const convex = getConvexGlobal();
     for (const [path, writes] of stashed) {
-      convex.components[path].db.restoreWrites(writes);
+      convex.components[path]?.db.restoreWrites(writes);
     }
   }
 }
@@ -3773,13 +4217,50 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
         modules,
       },
     },
-    transactionManager: new TransactionManager(limitsConfig),
+    transactionManager: new TransactionManager(
+      typeof limitsConfig === "object" ? { ...limitsConfig } : limitsConfig,
+    ),
     scheduler: new Scheduler(),
     syscall: syscallImpl(),
     asyncSyscall: asyncSyscallImpl(),
     jsSyscall: jsSyscallImpl(),
     deploymentJwtKey: null,
+    disposed: false,
   };
+  return createTestConvexFromGlobal<SchemaDef>(convexGlobal);
+}
+
+function createConvexGlobalFromSnapshot(
+  snapshotData: ConvexTestSnapshotData,
+): ConvexGlobal {
+  const components: Record<string, ComponentInfo> = {};
+  for (const [componentPath, componentSnapshot] of Object.entries(
+    snapshotData.components,
+  )) {
+    components[componentPath] = {
+      db: DatabaseFake.fromSnapshot(componentSnapshot.db),
+      modules: componentSnapshot.modules,
+    };
+  }
+  const limitsConfig = snapshotData.limitsConfig;
+  return {
+    components,
+    transactionManager: new TransactionManager(
+      typeof limitsConfig === "object" ? { ...limitsConfig } : limitsConfig,
+      snapshotData.lastCommitTs,
+    ),
+    scheduler: new Scheduler(),
+    syscall: syscallImpl(),
+    asyncSyscall: asyncSyscallImpl(),
+    jsSyscall: jsSyscallImpl(),
+    deploymentJwtKey: snapshotData.deploymentJwtKey,
+    disposed: false,
+  };
+}
+
+function createTestConvexFromGlobal<
+  SchemaDef extends SchemaDefinition<any, boolean>,
+>(convexGlobal: ConvexGlobal): TestConvex<SchemaDef> {
   ensureGlobalProxy();
 
   // Wrap all function properties to run within this test's ALS context.
@@ -3789,8 +4270,12 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
       const val = (obj as any)[key];
       result[key] =
         typeof val === "function"
-          ? (...args: any[]) =>
-              convexGlobalStorage.run(convexGlobal, () => val(...args))
+          ? (...args: any[]) => {
+              if (convexGlobal.disposed) {
+                return Promise.reject(disposedError());
+              }
+              return convexGlobalStorage.run(convexGlobal, () => val(...args));
+            }
           : val;
     }
     return result;
@@ -3801,6 +4286,7 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
     schema: SchemaDefinition<GenericSchema, boolean>,
     glob: Record<string, () => Promise<any>>,
   ) {
+    assertNotDisposed(convexGlobal);
     const componentInfo = {
       db: new DatabaseFake(schema, componentPath),
       modules: moduleCache(glob),
@@ -3809,14 +4295,83 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
     return componentsGeneric()[componentPath] as unknown as ComponentApi;
   }
 
+  function snapshot(): TestConvexSnapshot<
+    DataModelFromSchemaDefinition<SchemaDef>
+  > {
+    assertNotDisposed(convexGlobal);
+    if (convexGlobal.transactionManager.isInTransaction()) {
+      throw new Error(
+        "Cannot call `snapshot()` while a transaction is in progress. " +
+          "Await any running queries, mutations, or `t.run()` calls before taking a snapshot.",
+      );
+    }
+    if (convexGlobal.scheduler.anyFunctionsRunning()) {
+      throw new Error(
+        "Cannot call `snapshot()` while scheduled functions are in progress. " +
+          "Wait for them with `finishInProgressScheduledFunctions()` or `finishAllScheduledFunctions()` before taking a snapshot.",
+      );
+    }
+    for (const component of Object.values(convexGlobal.components)) {
+      if (component.db.hasPendingScheduledFunctions()) {
+        throw new Error(
+          "Cannot call `snapshot()` while scheduled functions are pending. " +
+            "Drain them with `finishAllScheduledFunctions()` or cancel them before taking a snapshot.",
+        );
+      }
+    }
+    const components: Record<string, ComponentSnapshot> = {};
+    for (const [componentPath, component] of Object.entries(
+      convexGlobal.components,
+    )) {
+      components[componentPath] = {
+        db: component.db.snapshot(),
+        modules: component.modules,
+      };
+    }
+    const limitsConfig = convexGlobal.transactionManager.limitsConfig;
+    const snapshotData: ConvexTestSnapshotData = {
+      components,
+      limitsConfig:
+        typeof limitsConfig === "object" ? { ...limitsConfig } : limitsConfig,
+      lastCommitTs: convexGlobal.transactionManager.lastCommitTs,
+      deploymentJwtKey: convexGlobal.deploymentJwtKey,
+    };
+    return {
+      fork() {
+        return createTestConvexFromGlobal<SchemaDef>(
+          createConvexGlobalFromSnapshot(snapshotData),
+        );
+      },
+    };
+  }
+
+  async function dispose(): Promise<void> {
+    if (convexGlobal.disposed) {
+      return;
+    }
+    convexGlobal.disposed = true;
+    convexGlobal.scheduler.dispose();
+    for (const component of Object.values(convexGlobal.components)) {
+      component.db.dispose();
+    }
+    convexGlobal.components = {};
+    convexGlobal.deploymentJwtKey = null;
+  }
+
   // Each accessor is immutable: `withIdentity` and `withRequestMetadata`
   // return a new one, keeping what the other method configured, so they can be
   // called in either order.
   function testAccessor(auth: AuthFake, requestOptions: RequestOptions): any {
     return {
       ...wrapInContext(withAuth(auth, requestOptions)),
-      jwks: () => convexGlobalStorage.run(convexGlobal, deploymentJwks),
+      jwks: () => {
+        if (convexGlobal.disposed) {
+          return Promise.reject(disposedError());
+        }
+        return convexGlobalStorage.run(convexGlobal, deploymentJwks);
+      },
       withIdentity(identity: Partial<UserIdentity>) {
+        assertNotDisposed(convexGlobal);
         const subject =
           identity.subject ?? "" + simpleHash(JSON.stringify(identity));
         const issuer = identity.issuer ?? "https://convex.test";
@@ -3831,6 +4386,7 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
       withRequestMetadata(
         metadata: Partial<Pick<RequestMetadata, "ip" | "userAgent">>,
       ) {
+        assertNotDisposed(convexGlobal);
         return testAccessor(auth, {
           ip: metadata.ip ?? null,
           userAgent: metadata.userAgent ?? null,
@@ -3842,6 +4398,9 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
   return {
     ...testAccessor(new AuthFake(), DEFAULT_REQUEST_OPTIONS),
     registerComponent,
+    snapshot,
+    dispose,
+    [asyncDisposeSymbol]: dispose,
   };
 }
 
@@ -4420,8 +4979,12 @@ function withAuth(
       return response;
     },
 
-    finishInProgressScheduledFunctions: (): Promise<void> =>
-      getConvexGlobal().scheduler.finishInProgressScheduledFunctions(),
+    finishInProgressScheduledFunctions: async (): Promise<void> => {
+      const convex = getConvexGlobal();
+      assertNotDisposed(convex);
+      await convex.scheduler.finishInProgressScheduledFunctions();
+      assertNotDisposed(convex);
+    },
 
     finishAllScheduledFunctions: async (
       advanceTimers: () => void,
@@ -4430,11 +4993,14 @@ function withAuth(
       // Wait for all scheduled functions to finish, advancing time in between
       // each function.
       // Stop after a fixed number of iterations to avoid infinite loops.
-      const { scheduler } = getConvexGlobal();
+      const convex = getConvexGlobal();
+      assertNotDisposed(convex);
+      const { scheduler } = convex;
       const originalSetTimeout = globalOverridesStorage.exit(
         () => globalThis.setTimeout,
       );
       const advanceTimersIfActive = () => {
+        assertNotDisposed(convex);
         const currentSetTimeout = globalOverridesStorage.exit(
           () => globalThis.setTimeout,
         );
@@ -4464,6 +5030,7 @@ function withAuth(
           }
           idleTurns += 1;
           await yieldThroughRealTimers();
+          assertNotDisposed(convex);
           continue;
         }
         idleTurns = 0;
@@ -4482,9 +5049,13 @@ function withAuth(
                 reject(error);
               }
             };
-            void scheduler
-              .finishInProgressScheduledFunctions()
-              .then(resolve, reject);
+            void scheduler.finishInProgressScheduledFunctions().then(() => {
+              if (convex.disposed) {
+                reject(disposedError());
+              } else {
+                resolve();
+              }
+            }, reject);
             pump();
           });
         } finally {
